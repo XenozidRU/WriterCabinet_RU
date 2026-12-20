@@ -262,7 +262,9 @@ contextBridge.exposeInMainWorld('api', {
     importText: (bookId, filePath) => ipcRenderer.invoke('import:import-text', bookId, filePath),
     getState: (bookId) => ipcRenderer.invoke('import:get-state', bookId),
     estimate: (bookId) => ipcRenderer.invoke('import:estimate', bookId),
-    analyze: (bookId) => ipcRenderer.invoke('import:analyze', bookId),
+    // WP-A: провайдер, который будет выполнять задачи анализа (без запуска).
+    taskProvider: () => ipcRenderer.invoke('import:task-provider'),
+    analyze: (bookId, opts) => ipcRenderer.invoke('import:analyze', bookId, opts),
     cancel: (bookId) => ipcRenderer.invoke('import:cancel', bookId),
     getDraft: (bookId) => ipcRenderer.invoke('import:get-draft', bookId),
     applyDraft: (bookId, selection) => ipcRenderer.invoke('import:apply-draft', bookId, selection),

@@ -29,11 +29,12 @@ class ProviderError extends Error {
   }
 }
 
-/** Оценка размера контекста в токенах (грубо: ~3 символа на токен для RU). */
+/** Оценка размера контекста в токенах (грубо: ~2.4 символа на токен для
+ *  кириллицы — консервативнее прежних /3; JSON/латиница оценятся с запасом). */
 function estimateTokens(text) {
   const s = String(text || '');
   if (!s) return 0;
-  return Math.max(1, Math.ceil(s.length / 3));
+  return Math.max(1, Math.ceil(s.length / 2.4));
 }
 
 async function readErrorBody(res) {
@@ -246,6 +247,7 @@ async function openAIChatStream(opts, onChunk) {
     temperature,
     reasoningLevel,
     signal,
+    maxTokens = null,      // жёсткий лимит длины ответа (токены) — WP-C
     label = 'Сервер',
     attribution = false,   // заголовки OpenRouter (HTTP-Referer, X-Title)
     includeUsage = false,  // тело usage: {include: true} (OpenRouter)
@@ -255,11 +257,13 @@ async function openAIChatStream(opts, onChunk) {
   if (!model) throw new ProviderError(`${label}: модель не задана`);
   const body = { model, messages, stream: true };
   if (typeof temperature === 'number') body.temperature = temperature;
+  if (typeof maxTokens === 'number' && maxTokens > 0) body.max_tokens = maxTokens;
   if (includeUsage) body.usage = { include: true };
   if (withReasoning && reasoningLevel && reasoningLevel !== 'medium') body.reasoning = { effort: reasoningLevel };
 
   const doFetch = (b) => {
-    const t = withTimeout(signal, 300000);
+    // 600 с — как у Ollama: локальная генерация на больших книгах может быть долгой (WP-C).
+    const t = withTimeout(signal, 600000);
     const headers = { 'Content-Type': 'application/json' };
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
     if (attribution) {
@@ -436,14 +440,24 @@ async function ollamaEmbed({ baseUrl, model, texts, signal } = {}) {
  * @param {object} o {baseUrl?, model, messages, options?, signal?}
  * @param {(delta: string) => void} onChunk
  */
-async function ollamaChatStream({ baseUrl, model, messages, options, signal }, onChunk) {
+async function ollamaChatStream({ baseUrl, model, messages, options, maxTokens, signal }, onChunk) {
   const t = withTimeout(signal, 600000); // локальная генерация может быть долгой
+  // Жёсткий лимит длины ответа (WP-C): max_tokens → num_predict Ollama.
+  const ollamaOptions = { ...(options || {}) };
+  if (typeof maxTokens === 'number' && maxTokens > 0 && !ollamaOptions.num_predict) {
+    ollamaOptions.num_predict = maxTokens;
+  }
   let res;
   try {
     res = await fetch(`${ollamaBase(baseUrl)}/api/chat`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model, messages, stream: true, ...(options ? { options } : {}) }),
+      body: JSON.stringify({
+        model,
+        messages,
+        stream: true,
+        ...(Object.keys(ollamaOptions).length > 0 ? { options: ollamaOptions } : {})
+      }),
       signal: t.signal
     });
   } catch (e) {

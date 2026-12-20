@@ -168,7 +168,7 @@ try {
   // ==========================================================================
   log('промпты: реестр и рендер');
   const all = prompts.list();
-  check('промпты: в реестре 19 шаблонов', all.length === 19, `получено ${all.length}`);
+  check('промпты: в реестре 20 шаблонов', all.length === 20, `получено ${all.length}`);
   check(
     'промпты: у каждого есть поля и changed=false',
     all.every(
@@ -183,6 +183,14 @@ try {
     ['sync_system', 'sync_task'].every((k) => all.some((p) => p.key === k)));
   check('промпты: ключи импорта WP11 присутствуют',
     ['import_concept_chunk', 'import_concept_reduce', 'import_scenes_task'].every((k) => all.some((p) => p.key === k)));
+  check('промпты: ключ контроля полноты WP-D присутствует',
+    all.some((p) => p.key === 'import_completeness_check'));
+  const cpRender = prompts.render('import_completeness_check', {
+    'черновик': '{"concept":{}}',
+    'результаты': '[{"characters":[]}]'
+  });
+  check('import_completeness_check: плейсхолдеры подставлены, маркеры на месте',
+    cpRender.includes('== Черновик ==') && cpRender.includes('{"concept":{}}') && !cpRender.includes('{черновик}'));
   check('промпты: группа «Импорт книги» у промптов импорта',
     all.filter((p) => p.key.startsWith('import_')).every((p) => p.group === 'Импорт книги'));
   check('промпты: ключи арт-студии WP12 присутствуют',

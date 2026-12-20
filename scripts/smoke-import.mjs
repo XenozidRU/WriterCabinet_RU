@@ -5,8 +5,10 @@
 // Ollama (NDJSON). Сеть наружу не нужна; живые LLM-прогоны не требуются.
 //
 // Покрыто: определение кодировки (UTF-8/Windows-1251), собственный парсер DOCX
-// (zip через node:zlib, без зависимостей — О3), чанкинг, map-reduce анализ
-// (индикатор «Чанк N/M», повторная попытка при неразборчивом JSON), черновики
+// (zip через node:zlib, без зависимостей — О3), чанкинг, единицы анализа по
+// главам (WP-B: buildAnalysisUnits, фолбэк chunkText, дорезка больших глав),
+// map-reduce анализ (индикатор прогресса по главам, повторная попытка при
+// неразборчивом JSON, чекпоинты и продолжение шага 2), черновики
 // в meta (решение О7), применение черновика через репозитории только после
 // подтверждения, статусы import_job, регулярки заголовков и разбиение на главы,
 // счётчики слов сцен, замена структуры с бэкапом в meta (сюжетные линии
@@ -186,7 +188,21 @@ const mockState = {
   sceneCalls: 0,
   badResponses: 0, // ответы не-JSON (для теста повторной попытки)
   failFirstChunk: false,
-  lastSceneAnswer: null
+  // WP-B (тест чекпоинтов): провалить все ответы (и повтор) для единицы
+  // анализа с этим заголовком — анализ должен упасть и продолжиться позже.
+  failUnitTitle: null,
+  // WP-C (тест многослойного слияния): вместо обычного — крупный ответ map-фазы
+  // с bio персонажей, повторённым N раз (размер результата ∝ N).
+  bigChunkRepeats: null,
+  lastReduceOptions: null, // options последнего запроса слияния (num_predict)
+  lastMapOptions: null, // options последнего map-запроса (должно быть без num_predict)
+  lastSceneAnswer: null,
+  // WP-D (тесты контроля полноты): ответ на запрос проверки (дополнения);
+  // null — пустой ответ («ничего не упущено»).
+  completenessAnswer: null,
+  checkCalls: 0,
+  lastCheckOptions: null, // options последнего запроса проверки полноты (num_predict)
+  lastReduceTask: null // текст последнего запроса слияния (проверка дополнений)
 };
 
 const server = http.createServer((req, res) => {
@@ -241,18 +257,52 @@ const server = http.createServer((req, res) => {
         return;
       }
 
-      // Маркеры задач импорта (см. промпты import_concept_chunk/reduce/scenes_task).
-      if (task.includes('== Фрагмент книги ==')) {
-        mockState.chunkCalls++;
-        if (mockState.failFirstChunk) {
+      // WP-B (тест чекпоинтов): провалить все ответы (и повторную попытку) для
+      // единицы анализа с этим заголовком — анализ должен упасть и продолжиться
+      // позже. Проверяем весь диалог: в повторе исходная задача — messages[0].
+      if (mockState.failUnitTitle) {
+        const allTextFail = messages.map((m) => String(m.content || '')).join('\n');
+        if (allTextFail.includes(mockState.failUnitTitle)) {
           mockState.badResponses++;
           write({ message: { role: 'assistant', content: 'Не JSON, а просто текст.' }, done: false });
           return finish();
         }
+      }
+
+      // Маркеры задач импорта (см. промпты import_concept_chunk/reduce/scenes_task).
+      if (task.includes('== Фрагмент книги ==')) {
+        mockState.chunkCalls++;
+        mockState.lastMapOptions = json.options || null;
+        if (mockState.failFirstChunk) {
+          mockState.failFirstChunk = false; // провал ровно один раз — повтор проходит
+          mockState.badResponses++;
+          write({ message: { role: 'assistant', content: 'Не JSON, а просто текст.' }, done: false });
+          return finish();
+        }
+        if (mockState.bigChunkRepeats) {
+          const reps = mockState.bigChunkRepeats;
+          return streamAnswer({
+            concept: { genre: 'фэнтези', audience: '', logline: 'Л', theme: '', mood: '', setting: '', protagonist: '', conflict: '' },
+            categories: [],
+            characters: Array.from({ length: 60 }, (_, i) => ({ name: `Персонаж ${i}`, role: 'герой', bio: 'Описание персонажа '.repeat(reps) })),
+            plotlines: []
+          });
+        }
         return streamAnswer(CHUNK_ANSWER);
+      }
+      // WP-D: контроль полноты (промпт import_completeness_check): черновик +
+      // группа сырых результатов → упущенные сущности (или пустой ответ).
+      if (task.includes('== Черновик ==')) {
+        mockState.checkCalls++;
+        mockState.lastCheckOptions = json.options || null;
+        return streamAnswer(
+          mockState.completenessAnswer || { concept: {}, categories: [], characters: [], plotlines: [] }
+        );
       }
       if (task.includes('== Результаты анализа фрагментов ==')) {
         mockState.reduceCalls++;
+        mockState.lastReduceOptions = json.options || null;
+        mockState.lastReduceTask = task;
         return streamAnswer(REDUCE_ANSWER);
       }
       if (task.includes('== Текст главы ==')) {
@@ -402,7 +452,7 @@ try {
   // 2. Кодировки, парсеры, утилиты (юнит-проверки)
   // ==========================================================================
   log('кодировки и парсеры');
-  check('константы: CHUNK_SIZE=50000, лимиты текста', imp.CHUNK_SIZE === 50000 && imp.MIN_TEXT_CHARS === 200 && imp.MAX_TEXT_CHARS === 3000000);
+  check('константы: CHUNK_SIZE=50000, REDUCE_MAX_JSON=50000, лимиты текста', imp.CHUNK_SIZE === 50000 && imp.MIN_TEXT_CHARS === 200 && imp.MAX_TEXT_CHARS === 3000000 && imp.REDUCE_MAX_JSON === 50000);
 
   check('кодировка: UTF-8 без BOM', imp.detectEncoding(Buffer.from('Привет, мир! Текст на русском.', 'utf8')) === 'utf-8');
   check('кодировка: UTF-8 с BOM', imp.detectEncoding(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('Текст', 'utf8')])) === 'utf-8');
@@ -525,6 +575,31 @@ try {
   check('split: текст до заголовка → глава «Начало»', withPreamble.length === 2 && withPreamble[0].title === 'Начало' && withPreamble[1].title === 'Глава 1');
   check('split: без заголовков → []', imp.splitChapters('Просто текст.'.repeat(30)).length === 0);
 
+  // WP-B: единицы анализа (решение «одна глава = один чанк»).
+  const unitsA = imp.buildAnalysisUnits(txtUtf8);
+  check('units: главы → единицы анализа с заголовками', unitsA.length === 2 && unitsA[0].title === 'Пролог' && unitsA[1].title === 'Глава 1. Дорога', JSON.stringify(unitsA.map((u) => u.title)));
+  check('units: текст единицы — тело главы без заголовка', unitsA[0].text.includes('лес помнит всё') && !unitsA[0].text.includes('Пролог'));
+  const unitsNoHead = imp.buildAnalysisUnits('Просто текст. '.repeat(5000)); // без заголовков, > CHUNK_SIZE
+  check('units: без заголовков → фолбэк chunkText («Часть N»)', unitsNoHead.length === 2 && unitsNoHead[0].title === 'Часть 1' && unitsNoHead[1].title === 'Часть 2', JSON.stringify(unitsNoHead.map((u) => u.title)));
+  const bigBody = Array.from(
+    { length: 1200 },
+    (_, i) => `Строка ${i} достаточно длинная для теста дорезки большой главы по частям.`
+  ).join('\n');
+  const unitsBig = imp.buildAnalysisUnits(`Глава 7. Большая\n\n${bigBody}`);
+  check('units: глава > CHUNK_SIZE → части с суффиксом «(часть N)»', unitsBig.length === 2 && unitsBig[0].title === 'Глава 7. Большая (часть 1)' && unitsBig[1].title === 'Глава 7. Большая (часть 2)', JSON.stringify(unitsBig.map((u) => u.title)));
+  check('units: пустой текст → []', imp.buildAnalysisUnits('   ').length === 0);
+  check('units: отпечаток текста различает разный текст', imp.textFingerprint('абв') !== imp.textFingerprint('абг') && imp.textFingerprint('абв') === imp.textFingerprint('абв'));
+
+  // WP-C: упаковка результатов слияния в группы ≤ REDUCE_MAX_JSON.
+  const mkItem = (kb) => ({ concept: {}, categories: [], characters: [{ name: 'А', role: '', bio: 'x'.repeat(kb * 1000) }], plotlines: [] });
+  const pack1 = imp.packIntoGroups([mkItem(5), mkItem(5), mkItem(5)], 12000);
+  check('pack: упаковка в группы ≤ лимита, порядок сохранён', pack1.length === 2 && pack1[0].length === 2 && pack1[1].length === 1, JSON.stringify(pack1.map((g) => g.length)));
+  const pack2 = imp.packIntoGroups([mkItem(20)], 5000);
+  check('pack: oversized-результат — своя группа', pack2.length === 1 && pack2[0].length === 1);
+  check('pack: пустой список → []', imp.packIntoGroups([], 5000).length === 0);
+  const pack3 = imp.packIntoGroups([mkItem(5), mkItem(5), mkItem(5)], 100000);
+  check('pack: всё влезает → одна группа', pack3.length === 1 && pack3[0].length === 3);
+
   // ==========================================================================
   // 3. Шаг 1: импорт текста (TXT/CP1251/DOCX/MD + ошибки)
   // ==========================================================================
@@ -612,13 +687,13 @@ try {
   // ==========================================================================
   log('шаг 2: анализ');
   const est = imp.estimateAnalysis(bookA.id);
-  check('шаг 2: оценка токенов до старта', est.chunks === 1 && est.chars > 0 && est.estimatedPromptTokens > 0 && est.estimatedCompletionTokens > 0, JSON.stringify(est));
+  check('шаг 2: оценка токенов до старта', est.chunks === 2 && est.chars > 0 && est.estimatedPromptTokens > 0 && est.estimatedCompletionTokens > 0, JSON.stringify(est));
 
   const summaryA = await imp.analyzeBook(bookA.id);
   check('шаг 2: сводка анализа', summaryA && summaryA.conceptFields === 6 && summaryA.categories === 1 && summaryA.elements === 2 && summaryA.characters === 2 && summaryA.plotlines === 1, JSON.stringify(summaryA));
 
   const progChunk = events.find((e) => e.ch === 'import:progress' && e.payload.bookId === bookA.id && e.payload.step === 2 && e.payload.phase === 'chunk');
-  check('шаг 2: индикатор «Чанк N/M» (событие прогресса)', !!progChunk && progChunk.payload.current === 1 && progChunk.payload.total === 1, JSON.stringify(progChunk && progChunk.payload));
+  check('шаг 2: индикатор прогресса по главам (событие)', !!progChunk && progChunk.payload.current === 1 && progChunk.payload.total === 2 && progChunk.payload.unit === 'Пролог', JSON.stringify(progChunk && progChunk.payload));
   const doneA = events.find((e) => e.ch === 'import:done' && e.payload.bookId === bookA.id && e.payload.step === 2);
   check('шаг 2: событие import:done', !!doneA && !!doneA.payload.summary);
 
@@ -634,7 +709,7 @@ try {
   // Повторная попытка при неразборчивом JSON + защита от параллельного запуска.
   mockState.failFirstChunk = true;
   const started = imp.startAnalysis(bookB.id);
-  check('шаг 2: startAnalysis без ожидания', started.started === true && started.chunks === 1, JSON.stringify(started));
+  check('шаг 2: startAnalysis без ожидания', started.started === true && started.chunks === 2, JSON.stringify(started));
   let guardErr = '';
   try {
     imp.startAnalysis(bookB.id);
@@ -650,6 +725,193 @@ try {
   // Учёт расхода (ai_usage, subsystem=import).
   const usageA = dbh.prepare("SELECT COUNT(*) AS n FROM ai_usage WHERE subsystem = 'import' AND ok = 1 AND book_id = ?").get(bookA.id);
   check('шаг 2: учёт расхода (ai_usage)', usageA.n >= 2, `n=${usageA.n}`);
+
+  // ==========================================================================
+  // 4b. WP-B: чекпоинт map-фазы и продолжение шага 2
+  // ==========================================================================
+  log('шаг 2: чекпоинт и продолжение');
+  const bookCp = library.createBook({ title: 'Импорт — чекпоинт', seriesId: null });
+  const fText = [
+    'Глава 1. Дорога',
+    '',
+    'Утром Алиса собрала дорожный мешок и вышла за ворота — дорога к башне начиналась именно с этого шёпота леса, который помнил всё.',
+    '',
+    'Глава 2. Встреча',
+    '',
+    'На перроне вокзала её ждал Борис со старым чемоданом, и вокзал гудел, но Алиса не замечала ничего вокруг.',
+    '',
+    'Глава 3. Возвращение',
+    '',
+    'Домой они вернулись поздно вечером, и письмо незнакомца легло на стол рядом с дорожным мешком.'
+  ].join('\n');
+  const fPath = path.join(tmpDir, 'book-cp.txt');
+  fs.writeFileSync(fPath, fText, 'utf8');
+  imp.importText(bookCp.id, fPath);
+  const unitsF = imp.buildAnalysisUnits(fText);
+  check('чекпоинт: фикстура — 3 главы', unitsF.length === 3, JSON.stringify(unitsF.map((u) => u.title)));
+
+  // Сбой на второй главе: первая сохраняется в чекпоинт, анализ падает.
+  mockState.failUnitTitle = 'Глава 2';
+  let fErr = '';
+  try {
+    await imp.analyzeBook(bookCp.id);
+  } catch (e) {
+    fErr = e.message;
+  }
+  check('чекпоинт: сбой на второй главе — ошибка указывает фрагмент', /Глава 2/.test(fErr) && /JSON/.test(fErr), fErr);
+  const cpRaw = dbh.prepare('SELECT value FROM meta WHERE key = ?').get(`import.mapProgress.${bookCp.id}`);
+  let cpResults = [];
+  try {
+    cpResults = JSON.parse(cpRaw.value).results;
+  } catch {
+    /* чекпоинта нет */
+  }
+  check('чекпоинт: результаты первой главы сохранены', !!cpRaw && cpResults.length === 1 && cpResults[0].concept.genre === 'фэнтези', `n=${cpResults.length}`);
+  // WP-C: сырые ответы при сбое разбора сохранены в журнал диагностики.
+  const diagRaw = dbh.prepare('SELECT value FROM meta WHERE key = ?').get(`import.diag.${bookCp.id}`);
+  let diagEntries = [];
+  try {
+    diagEntries = JSON.parse(diagRaw.value);
+  } catch {
+    /* журнала нет */
+  }
+  check('диагностика: сырой ответ при сбое сохранён (2 неудачи × повтор)', diagEntries.length === 2 && diagEntries.every((e) => e.kind === 'map' && /Не JSON/.test(e.raw)), `n=${diagEntries.length}`);
+
+  // Продолжение: готовая глава не повторяется, достраиваются только хвост.
+  mockState.failUnitTitle = null;
+  const callsBefore = mockState.chunkCalls;
+  const summaryF = await imp.analyzeBook(bookCp.id);
+  check('чекпоинт: повторный анализ завершён (черновик готов)', !!summaryF && !!imp.getDraft(bookCp.id));
+  check('чекпоинт: продолжение без повтора готовой главы (2 вызова map)', mockState.chunkCalls - callsBefore === 2, `вызовов: ${mockState.chunkCalls - callsBefore}`);
+  const cpGone = dbh.prepare('SELECT value FROM meta WHERE key = ?').get(`import.mapProgress.${bookCp.id}`);
+  check('чекпоинт: после успеха чекпоинт удалён', !cpGone);
+  // Чекпоинт становится недействительным при изменении текста.
+  const f2Path = path.join(tmpDir, 'book-cp2.txt');
+  fs.writeFileSync(f2Path, fText.replace('Встреча', 'Встреча на вокзале'), 'utf8');
+  imp.importText(bookCp.id, f2Path);
+  const callsBefore2 = mockState.chunkCalls;
+  dbh.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(
+    `import.mapProgress.${bookCp.id}`,
+    JSON.stringify({ v: 1, fingerprint: imp.textFingerprint(fText), results: [{}] })
+  );
+  const summaryF2 = await imp.analyzeBook(bookCp.id);
+  check('чекпоинт: текст изменился → анализ заново (3 вызова map)', !!summaryF2 && mockState.chunkCalls - callsBefore2 === 3, `вызовов: ${mockState.chunkCalls - callsBefore2}`);
+
+  // ==========================================================================
+  // 4c. WP-C: слияние упаковкой в группы (крупные результаты map-фазы)
+  // ==========================================================================
+  log('шаг 2: слияние в группы');
+  const grText = [
+    'Глава 1. Первая',
+    '',
+    'Первый фрагмент текста для теста многослойного слияния результатов анализа.',
+    '',
+    'Глава 2. Вторая',
+    '',
+    'Второй фрагмент текста для теста многослойного слияния результатов анализа.',
+    '',
+    'Глава 3. Третья',
+    '',
+    'Третий фрагмент текста для теста многослойного слияния результатов анализа.'
+  ].join('\n');
+  const grPath = path.join(tmpDir, 'book-gr.txt');
+  fs.writeFileSync(grPath, grText, 'utf8');
+
+  // Сценарий A: результаты ~22 КЗ — двое влезают в REDUCE_MAX_JSON (50 КЗ),
+  // втроём нет: группа [1+2] сливается одним вызовом, результат 3 проходит без
+  // вызова; затем финальное слияние. Итого 2 вызова reduce.
+  const bookGr = library.createBook({ title: 'Импорт — слияние групп', seriesId: null });
+  imp.importText(bookGr.id, grPath);
+  mockState.bigChunkRepeats = 17;
+  const grCallsBefore = mockState.reduceCalls;
+  const summaryGr = await imp.analyzeBook(bookGr.id);
+  check('слияние: многослойное слияние завершено (черновик готов)', !!summaryGr && !!imp.getDraft(bookGr.id));
+  check('слияние: группа из 2 результатов + финальное = 2 вызова reduce', mockState.reduceCalls - grCallsBefore === 2, `вызовов: ${mockState.reduceCalls - grCallsBefore}`);
+  check('слияние: запрос слияния ушёл с лимитом num_predict', !!mockState.lastReduceOptions && mockState.lastReduceOptions.num_predict === imp.REDUCE_MAX_TOKENS, JSON.stringify(mockState.lastReduceOptions));
+  check('слияние: map-запросы без num_predict', !mockState.lastMapOptions || !mockState.lastMapOptions.num_predict, JSON.stringify(mockState.lastMapOptions));
+
+  // Сценарий B: результаты ~35 КЗ — попарно НЕ влезают в лимит: все группы
+  // одиночные, каждый результат сжимается отдельным вызовом (3) + финальное.
+  // Итого 4 вызова reduce. (Раньше такой расклад зацикливал слияние.)
+  const bookGr2 = library.createBook({ title: 'Импорт — сжатие oversized', seriesId: null });
+  const gr2Path = path.join(tmpDir, 'book-gr2.txt');
+  fs.writeFileSync(gr2Path, grText, 'utf8');
+  imp.importText(bookGr2.id, gr2Path);
+  mockState.bigChunkRepeats = 28;
+  const gr2CallsBefore = mockState.reduceCalls;
+  const summaryGr2 = await imp.analyzeBook(bookGr2.id);
+  check('слияние: oversized-сжатие завершено (черновик готов)', !!summaryGr2 && !!imp.getDraft(bookGr2.id));
+  check('слияние: 3 сжатия + финальное = 4 вызова reduce', mockState.reduceCalls - gr2CallsBefore === 4, `вызовов: ${mockState.reduceCalls - gr2CallsBefore}`);
+  mockState.bigChunkRepeats = null;
+
+  // ==========================================================================
+  // 4d. WP-D: контроль полноты (сверка черновика с сырыми результатами)
+  // ==========================================================================
+  log('шаг 2: контроль полноты');
+  // Фикстура: книга > 150 КЗ (25 глав) — проверка включена по умолчанию.
+  const bigPara = 'Абзац текста для теста контроля полноты. '.repeat(150);
+  const bigParts = [];
+  for (let n = 1; n <= 25; n++) bigParts.push(`Глава ${n}. Свидание`, '', bigPara, '');
+  const bigText = bigParts.join('\n');
+  check('полнота: фикстура больше 150 КЗ', bigText.length > imp.COMPLETENESS_MIN_CHARS, `${bigText.length} > ${imp.COMPLETENESS_MIN_CHARS}`);
+  const bigPath = path.join(tmpDir, 'book-big.txt');
+  fs.writeFileSync(bigPath, bigText, 'utf8');
+  const bookBig = library.createBook({ title: 'Импорт — контроль полноты', seriesId: null });
+  imp.importText(bookBig.id, bigPath);
+
+  // По умолчанию: крупная книга → проверка выполняется (25 мелких результатов
+  // упаковываются в одну группу ≤ REDUCE_MAX_JSON → один вызов проверки).
+  const ckCallsBefore = mockState.checkCalls;
+  const summaryBig = await imp.analyzeBook(bookBig.id);
+  check('полнота: крупная книга — проверка выполняется по умолчанию', mockState.checkCalls - ckCallsBefore === 1, `вызовов: ${mockState.checkCalls - ckCallsBefore}`);
+  check('полнота: отчёт в summary (batches=1, пропусков нет)', !!summaryBig.completeness && summaryBig.completeness.batches === 1 && summaryBig.completeness.supplemented === false, JSON.stringify(summaryBig.completeness));
+  const ckDoneBig = events.filter((e) => e.ch === 'import:done' && e.payload.bookId === bookBig.id && e.payload.step === 2).pop();
+  check('полнота: отчёт в событии import:done', !!ckDoneBig && !!ckDoneBig.payload.completeness && ckDoneBig.payload.completeness.batches === 1, JSON.stringify(ckDoneBig && ckDoneBig.payload.completeness));
+  const ckProgBig = events.find((e) => e.ch === 'import:progress' && e.payload.bookId === bookBig.id && e.payload.phase === 'check');
+  check('полнота: прогресс phase=check', !!ckProgBig && ckProgBig.payload.current === 1 && ckProgBig.payload.total === 1, JSON.stringify(ckProgBig && ckProgBig.payload));
+  check('полнота: запрос проверки ушёл с лимитом num_predict', !!mockState.lastCheckOptions && mockState.lastCheckOptions.num_predict === imp.REDUCE_MAX_TOKENS, JSON.stringify(mockState.lastCheckOptions));
+  const repBigRaw = dbh.prepare('SELECT value FROM meta WHERE key = ?').get(`import.completeness.${bookBig.id}`);
+  let repBig = null;
+  try {
+    repBig = JSON.parse(repBigRaw.value);
+  } catch {
+    /* отчёта нет */
+  }
+  check('полнота: отчёт сохранён в meta (import.completeness)', !!repBig && repBig.batches === 1 && repBig.supplemented === false && !!repBig.at, JSON.stringify(repBig));
+
+  // Малая книга без opts — проверка по умолчанию НЕ выполняется.
+  const bookSm = library.createBook({ title: 'Импорт — полнота: малая книга', seriesId: null });
+  const smPath = path.join(tmpDir, 'book-sm.txt');
+  fs.writeFileSync(smPath, grText, 'utf8');
+  imp.importText(bookSm.id, smPath);
+  const ckCallsBefore2 = mockState.checkCalls;
+  const summarySm = await imp.analyzeBook(bookSm.id);
+  check('полнота: малая книга — проверка по умолчанию не выполняется', mockState.checkCalls - ckCallsBefore2 === 0, `вызовов: ${mockState.checkCalls - ckCallsBefore2}`);
+  check('полнота: малая книга — в summary нет отчёта', !summarySm.completeness);
+
+  // Явное включение для малой книги + найденное дополнение: проверка →
+  // финальное слияние дополняет черновик (сводка + дополнение = 2 вызова reduce).
+  mockState.completenessAnswer = {
+    concept: {},
+    categories: [],
+    characters: [{ name: 'Упущенный персонаж', role: 'наблюдатель', bio: 'Есть в результатах, но не попал в черновик' }],
+    plotlines: []
+  };
+  const ckCallsBefore3 = mockState.checkCalls;
+  const redCallsBefore3 = mockState.reduceCalls;
+  const summarySup = await imp.analyzeBook(bookSm.id, { completeness: true });
+  check('полнота: явное включение для малой книги — проверка выполнена', mockState.checkCalls - ckCallsBefore3 === 1, `вызовов: ${mockState.checkCalls - ckCallsBefore3}`);
+  check('полнота: дополнение → финальное слияние (2 вызова reduce)', mockState.reduceCalls - redCallsBefore3 === 2, `вызовов: ${mockState.reduceCalls - redCallsBefore3}`);
+  check('полнота: отчёт — supplemented=true, персонажей 1', !!summarySup.completeness && summarySup.completeness.supplemented === true && summarySup.completeness.characters === 1 && summarySup.completeness.batches === 1, JSON.stringify(summarySup.completeness));
+  check('полнота: дополнение попало в запрос финального слияния', /Упущенный персонаж/.test(mockState.lastReduceTask || ''));
+  check('полнота: после дополнения черновик записан', !!imp.getDraft(bookSm.id));
+
+  // Явное отключение для крупной книги — проверка не выполняется.
+  const ckCallsBefore4 = mockState.checkCalls;
+  const summaryBigOff = await imp.analyzeBook(bookBig.id, { completeness: false });
+  check('полнота: явное отключение — проверки нет даже для крупной книги', mockState.checkCalls - ckCallsBefore4 === 0, `вызовов: ${mockState.checkCalls - ckCallsBefore4}`);
+  check('полнота: явное отключение — в summary нет отчёта', !summaryBigOff.completeness);
+  mockState.completenessAnswer = null;
 
   // ==========================================================================
   // 5. Отмена активной операции (slow-model)

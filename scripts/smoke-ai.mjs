@@ -252,6 +252,8 @@ try {
   );
 
   check('estimateTokens: оценка не пустая', providers.estimateTokens('раз два три четыре') > 0);
+  // WP-C: консервативная оценка ~2.4 знака на токен (было /3).
+  check('estimateTokens: ~2.4 знака на токен', providers.estimateTokens('а'.repeat(240)) === 100 && providers.estimateTokens('') === 0);
   log('openrouter: раздел провайдеров завершён');
 
   // ==========================================================================

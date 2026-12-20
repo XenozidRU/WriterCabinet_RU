@@ -32,8 +32,34 @@ function defaults() {
     reasoning_level: 'medium',
     provider: 'openrouter',
     local_base_url: null,
-    price_tier: 'standard'
+    price_tier: 'standard',
+    // WP-A (план импорта больших книг): облачные провайдеры по умолчанию ЗАПРЕЩЕНЫ.
+    // Явное управление: пользователь включает на экране «Модели»; пока выключено,
+    // openrouter исключается из цепочек выбора (чат и эмбеддинги), а при явном
+    // выборе облака в настройках — понятная ошибка вместо тихой подмены.
+    allow_cloud: false
   };
+}
+
+// Ключ в таблице meta (схема БД не меняется — тот же паттерн, что у prompts.js).
+const ALLOW_CLOUD_KEY = 'settings.allow_cloud_providers';
+
+/** Разрешены ли облачные провайдеры (meta, '1'/'0'; по умолчанию — нет). */
+function getAllowCloud() {
+  if (!dbh) return false;
+  try {
+    const row = dbh.prepare('SELECT value FROM meta WHERE key = ?').get(ALLOW_CLOUD_KEY);
+    return row ? row.value === '1' : false;
+  } catch {
+    return false;
+  }
+}
+
+function setAllowCloud(allowed) {
+  requireReady();
+  dbh
+    .prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+    .run(ALLOW_CLOUD_KEY, allowed ? '1' : '0');
 }
 
 /** Нормализация адреса локального сервера (WP9): пустое → null, иначе URL. */
@@ -63,7 +89,8 @@ function get() {
     reasoning_level: row.reasoning_level,
     provider: row.provider,
     local_base_url: row.local_base_url ?? null,
-    price_tier: row.price_tier
+    price_tier: row.price_tier,
+    allow_cloud: getAllowCloud()
   };
 }
 
@@ -96,6 +123,8 @@ function save(data) {
     if (!PRICE_TIERS.has(data.price_tier)) throw new Error('Недопустимый ценовой пресет');
     next.price_tier = data.price_tier;
   }
+  // WP-A: разрешение облачных провайдеров хранится в meta (вне model_config).
+  if (data.allow_cloud !== undefined) setAllowCloud(Boolean(data.allow_cloud));
   dbh
     .prepare(
       `UPDATE model_config
@@ -223,6 +252,7 @@ module.exports = {
   defaults,
   get,
   save,
+  getAllowCloud,
   logUsage,
   usageSummary,
   usageAll,

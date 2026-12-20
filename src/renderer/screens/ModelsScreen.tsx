@@ -117,6 +117,8 @@ export default function ModelsScreen() {
 
   // Черновик конфигурации (сохраняется кнопкой «Сохранить настройки»).
   const [provider, setProvider] = useState<AiProvider>('openrouter');
+  // WP-A (план импорта больших книг): облачные провайдеры по умолчанию выключены.
+  const [allowCloud, setAllowCloud] = useState(false);
   const [textModel, setTextModel] = useState('');
   const [routerModel, setRouterModel] = useState('');
   const [contextModel, setContextModel] = useState('');
@@ -188,6 +190,7 @@ export default function ModelsScreen() {
   const applySettings = useCallback((view: AiSettingsView) => {
     setSettings(view);
     setProvider(view.config.provider);
+    setAllowCloud(view.config.allow_cloud ?? false);
     setLocalProtocol(view.config.provider === 'openai' ? 'openai' : 'ollama');
     setLocalBaseUrl(view.config.local_base_url ?? '');
     setTextModel(view.config.text_model === 'auto' ? '' : view.config.text_model);
@@ -246,6 +249,8 @@ export default function ModelsScreen() {
     try {
       const saved = await api.saveAiSettings({
         provider,
+        // WP-A: явное разрешение облачных провайдеров (по умолчанию выключено).
+        allow_cloud: allowCloud,
         text_model: textModel.trim() || 'auto',
         router_model: routerModel.trim() || null,
         context_model: contextModel.trim() || null,
@@ -556,6 +561,26 @@ export default function ModelsScreen() {
           ))}
         </div>
         <p className="muted-note">{PROVIDERS.find((p) => p.id === provider)?.hint}</p>
+
+        {/* WP-A (план импорта больших книг): облачные провайдеры по умолчанию
+            выключены; пока выключено, OpenRouter не используется для задач. */}
+        <label className="field field--check">
+          <input
+            type="checkbox"
+            checked={allowCloud}
+            onChange={(e) => {
+              setAllowCloud(e.target.checked);
+              markDirty();
+            }}
+          />
+          <span>Разрешить облачных провайдеров</span>
+        </label>
+        {!allowCloud && (provider === 'openrouter' || provider === 'mixed') && (
+          <p className="muted-note">
+            Облако выключено: задачи будут выполняться локально. Включите переключатель, чтобы разрешить
+            OpenRouter, или выберите локального провайдера.
+          </p>
+        )}
 
         {/* WP9: протокол локального сервера + адрес (+ необязательный ключ). */}
         {localUsed && (

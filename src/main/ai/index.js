@@ -98,12 +98,30 @@ function ollamaBase() {
  * mixed → OpenRouter при наличии ключа, иначе Ollama.
  * openai (WP9) → локальный/внешний OpenAI-совместимый сервер: требуются адрес
  * (local_base_url) и явно выбранная модель (не «auto»); ключ опционален.
+ *
+ * WP-A (план импорта больших книг): пока настройка «Разрешить облачных
+ * провайдеров» выключена (по умолчанию), openrouter исключается из выбора —
+ * при явном выборе облака бросается понятная ошибка, а mixed работает только
+ * на локальных провайдерах (OpenAI-совместимый сервер → Ollama).
  */
 function resolveChatProvider() {
   const cfg = settings.get();
+  const allowCloud = settings.getAllowCloud();
   const orKey = secrets.getSecret('openrouter');
   let provider = cfg.provider;
-  if (provider === 'mixed') provider = orKey ? 'openrouter' : 'ollama';
+  if (provider === 'openrouter' && !allowCloud) {
+    throw new Error(
+      'Облачные провайдеры выключены — откройте «Модели» и включите «Разрешить облачных провайдеров» ' +
+        'либо выберите локального провайдера'
+    );
+  }
+  if (provider === 'mixed') {
+    // Облако разрешено и ключ задан — OpenRouter (как раньше).
+    if (allowCloud && orKey) provider = 'openrouter';
+    // Облако выключено — только локальные: OpenAI-совместимый сервер → Ollama.
+    else if (!allowCloud && String(cfg.local_base_url || '').trim()) provider = 'openai';
+    else provider = 'ollama';
+  }
   if (provider === 'openrouter' && !orKey) {
     throw new Error('Не задан ключ OpenRouter — откройте «Подключение» в панели чата');
   }
@@ -132,14 +150,35 @@ function resolveChatProvider() {
 }
 
 /**
+ * WP-A: описание провайдера, который будет выполнять задачи ИИ (вкладка
+ * импорта). Не бросает исключение: при недоступности провайдера возвращает
+ * { ok: false, error }.
+ * @returns {{ ok: true, provider: string, model: string, allowCloud: boolean }
+ *          | { ok: false, error: string }}
+ */
+function taskProviderInfo() {
+  try {
+    const rp = resolveChatProvider();
+    let model = rp.model;
+    if (!model) model = rp.provider === 'ollama' ? '(авто — первая модель из Ollama)' : '(авто)';
+    return { ok: true, provider: rp.provider, model, allowCloud: settings.getAllowCloud() };
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+}
+
+/**
  * Провайдер эмбеддингов. Порядок (WP9): при provider='openai' — сначала
  * /embeddings локального сервера, затем Ollama (бесплатно, локально), затем
  * OpenRouter (если задан ключ). Прочие провайдеры — как в WP5.
+ * WP-A: пока «Разрешить облачных провайдеров» выключено, OpenRouter
+ * исключается из цепочки кандидатов.
  * Кандидат проверяется пробным эмбеддингом; при неудаче переходим к следующему.
  * Возвращает {provider, model, embed(texts)} или null.
  */
 async function resolveEmbedder() {
   const cfg = settings.get();
+  const allowCloud = settings.getAllowCloud();
   const orKey = secrets.getSecret('openrouter');
   const localKey = secrets.getSecret('openai');
   const localBase = String(cfg.local_base_url || '').trim();
@@ -157,7 +196,7 @@ async function resolveEmbedder() {
       cfg.provider === 'ollama' && cfg.context_model ? cfg.context_model : DEFAULT_EMBED_MODEL_OLLAMA;
     candidates.push({ provider: 'ollama', model: ollamaModel, apiKey: null, baseUrl: ollamaBase() });
   }
-  if (cfg.provider !== 'ollama' && orKey) {
+  if (allowCloud && cfg.provider !== 'ollama' && orKey) {
     const orModel = cfg.context_model || DEFAULT_EMBED_MODEL_OPENROUTER;
     candidates.push({ provider: 'openrouter', model: orModel, apiKey: orKey, baseUrl: orBaseUrl() });
   }
@@ -577,6 +616,7 @@ module.exports = {
   onSceneDeleted,
   resolveEmbedder,
   resolveChatProvider,
+  taskProviderInfo,
   ensureRagSync,
   handleSend,
   insertIntoScene,

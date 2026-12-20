@@ -68,8 +68,16 @@ const MIN_TEXT_CHARS = 200;
 const MAX_TEXT_CHARS = 3000000;
 /** Текст главы, передаваемый модели на шаге 4 (знаков; дальше — обрезка). */
 const MAX_CHAPTER_TEXT = 60000;
-/** Порог размера JSON результатов чанков для промежуточных сводок (знаков). */
-const REDUCE_MAX_JSON = 180000;
+/** Порог размера JSON результатов чанков для упаковки в группы слияния (знаков).
+ *  Вход каждого вызова слияния не превышает этот размер (WP-C: упаковка в группы
+ *  вместо строгого деления пополам — меньше вызовов при том же контроле входа). */
+const REDUCE_MAX_JSON = 50000;
+/** Жёсткий лимит длины ответа слияния в токенах (max_tokens/num_predict).
+ *  Промпт просит JSON ≤ ~40 000 знаков; лимит с запасом — на случай обрезки. */
+const REDUCE_MAX_TOKENS = 16384;
+
+/** WP-D: для книг больше этого объёма (знаков) контроль полноты включён по умолчанию. */
+const COMPLETENESS_MIN_CHARS = 150000;
 
 /** Поля концепции — как в world.js (CONCEPT_FIELDS). */
 const CONCEPT_FIELDS = [
@@ -156,6 +164,10 @@ const infoKey = (bid) => `import.info.${bid}`;
 const draftKey = (bid) => `import.draft.${bid}`;
 const backupKey = (bid) => `import.backup.${bid}`;
 const scenesAppliedKey = (bid) => `import.scenesApplied.${bid}`;
+/** WP-B: чекпоинт map-фазы анализа (продолжение шага 2 после сбоя/остановки). */
+const mapProgressKey = (bid) => `import.mapProgress.${bid}`;
+/** WP-D: отчёт контроля полноты черновика (диагностика для пользователя). */
+const completenessKey = (bid) => `import.completeness.${bid}`;
 
 function metaGet(key) {
   const row = dbh.prepare('SELECT value FROM meta WHERE key = ?').get(key);
@@ -166,6 +178,10 @@ function metaSet(key, value) {
   dbh
     .prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
     .run(key, String(value));
+}
+
+function metaDel(key) {
+  dbh.prepare('DELETE FROM meta WHERE key = ?').run(key);
 }
 
 function getJobs(bookId, limit = 20) {
@@ -513,6 +529,66 @@ function chunkText(text, size = CHUNK_SIZE) {
 }
 
 /**
+ * Единицы анализа шага 2 (решение «одна глава = один чанк»): разбиение на
+ * главы через splitChapters; если заголовки не найдены — фолбэк на размерное
+ * разбиение chunkText (прежнее поведение). Глава больше CHUNK_SIZE режется на
+ * части с сохранением заголовка-контекста (суффикс «(часть N)»).
+ * @param {string} text
+ * @returns {{ title: string, text: string }[]}
+ */
+function buildAnalysisUnits(text) {
+  const s = String(text || '').replace(/\r\n?/g, '\n');
+  if (!s.trim()) return [];
+  const chapters = splitChapters(s);
+  if (!chapters.length) {
+    return chunkText(s).map((c, i) => ({ title: `Часть ${i + 1}`, text: c }));
+  }
+  const units = [];
+  for (const ch of chapters) {
+    const body = String(ch.text || '').trim();
+    if (!body) continue;
+    if (body.length <= CHUNK_SIZE) {
+      units.push({ title: ch.title, text: body });
+      continue;
+    }
+    const parts = chunkText(body, CHUNK_SIZE);
+    parts.forEach((p, i) => units.push({ title: `${ch.title} (часть ${i + 1})`, text: p }));
+  }
+  return units;
+}
+
+/** Лёгкий отпечаток текста для чекпоинтов map-фазы (djb2 + длина). */
+function textFingerprint(s) {
+  let h = 5381;
+  for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0;
+  return `${s.length}:${(h >>> 0).toString(36)}`;
+}
+
+/** Сохранить чекпоинт map-фазы после каждой успешно обработанной единицы. */
+function saveMapProgress(bid, fp, results) {
+  metaSet(
+    mapProgressKey(bid),
+    JSON.stringify({ v: 1, fingerprint: fp, completedAt: new Date().toISOString(), results })
+  );
+}
+
+/**
+ * Прочитать чекпоинт map-фазы. null — нет чекпоинта или текст изменился
+ * (отпечаток не совпал): анализ начинается заново.
+ */
+function readMapProgress(bid, fp) {
+  const raw = metaGet(mapProgressKey(bid));
+  if (!raw) return null;
+  try {
+    const cp = JSON.parse(raw);
+    if (!cp || cp.v !== 1 || cp.fingerprint !== fp || !Array.isArray(cp.results)) return null;
+    return cp.results;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Оценка расхода токенов анализа до старта (ТЗ 5.2): промпты всех чанков +
  * сводка; completion — грубая оценка.
  * @param {number} bookId
@@ -521,10 +597,12 @@ function estimateAnalysis(bookId) {
   requireReady();
   const bid = requireBook(Number(bookId));
   const text = getImportedText(bid);
-  const chunks = chunkText(text);
+  const units = buildAnalysisUnits(text);
   let promptTokens = 0;
-  for (const c of chunks) {
-    promptTokens += providers.estimateTokens(promptsRepo.render('import_concept_chunk', { текст: c }));
+  for (const u of units) {
+    promptTokens += providers.estimateTokens(
+      promptsRepo.render('import_concept_chunk', { текст: u.text, 'контекст главы': u.title })
+    );
   }
   const sample = {
     concept: { genre: '', audience: '', logline: '', theme: '', mood: '', setting: '', protagonist: '', conflict: '' },
@@ -532,13 +610,13 @@ function estimateAnalysis(bookId) {
     characters: [{ name: '', role: '', bio: '' }],
     plotlines: [{ name: '', description: '' }]
   };
-  const reduceSample = JSON.stringify(Array(Math.min(chunks.length, 30)).fill(sample));
+  const reduceSample = JSON.stringify(Array(Math.min(units.length, 30)).fill(sample));
   promptTokens += providers.estimateTokens(
     promptsRepo.render('import_concept_reduce', { результаты: reduceSample })
   );
-  const completionTokens = chunks.length * 1200 + 1500;
+  const completionTokens = units.length * 1200 + 1500;
   return {
-    chunks: chunks.length,
+    chunks: units.length,
     chars: text.length,
     estimatedPromptTokens: promptTokens,
     estimatedCompletionTokens: completionTokens
@@ -574,14 +652,17 @@ function logUsage(bookId, rp, model, messages, res, ok) {
 
 /**
  * Один запрос к модели с одной повторной попыткой при неразборчивом ответе.
+ * @param {function} [onBad] колбэк с сырым ответом при неудачном разборе JSON
+ *   (дигностика сырых ответов — WP-C).
  * @returns {Promise<object | null>} разобранный JSON или null
  */
-async function chatJsonOnce(streamOpts, task, retryHint, onLog) {
+async function chatJsonOnce(streamOpts, task, retryHint, onLog, onBad) {
   let messages = [{ role: 'user', content: task }];
   let res = await providers.chatStream({ ...streamOpts, messages }, () => {});
   let raw = extractJson(res.content);
   onLog(messages, res, !!raw);
   if (!raw) {
+    if (onBad) onBad(res.content);
     messages = [
       ...messages,
       { role: 'assistant', content: String(res.content || '').slice(0, 4000) },
@@ -590,8 +671,55 @@ async function chatJsonOnce(streamOpts, task, retryHint, onLog) {
     res = await providers.chatStream({ ...streamOpts, messages }, () => {});
     raw = extractJson(res.content);
     onLog(messages, res, !!raw);
+    if (!raw && onBad) onBad(res.content);
   }
   return raw;
+}
+
+/**
+ * Диагностика (WP-C): сырой ответ модели при ошибке разбора JSON сохраняется
+ * в meta-журнал (обрезанный, с ограничением длины) — для разбора инцидентов
+ * на больших книгах. Журнал не должен ронять анализ — вся запись в try/catch.
+ */
+function logDiag(bid, kind, raw) {
+  try {
+    const key = `import.diag.${bid}`;
+    let entries = [];
+    try {
+      const parsed = JSON.parse(metaGet(key) || '[]');
+      if (Array.isArray(parsed)) entries = parsed;
+    } catch {
+      /* повреждённый журнал — начинаем заново */
+    }
+    entries.push({ at: new Date().toISOString(), kind, raw: String(raw || '').slice(0, 2000) });
+    if (entries.length > 20) entries = entries.slice(entries.length - 20);
+    metaSet(key, JSON.stringify(entries));
+  } catch {
+    /* диагностика не должна мешать анализу */
+  }
+}
+
+/**
+ * Упаковка результатов map-фазы в группы, JSON которых не превышает maxJson
+ * знаков (WP-C). Порядок сохраняется; один oversized-результат даёт группу
+ * из одного элемента (такая группа не требует вызова слияния).
+ */
+function packIntoGroups(items, maxJson) {
+  const groups = [];
+  let group = [];
+  let size = 2; // внешние скобки массива
+  for (const item of items) {
+    const s = JSON.stringify(item).length;
+    if (group.length > 0 && size + s + 1 > maxJson) {
+      groups.push(group);
+      group = [];
+      size = 2;
+    }
+    group.push(item);
+    size += s + 1;
+  }
+  if (group.length > 0) groups.push(group);
+  return groups;
 }
 
 /** Нормализация результата анализа (одного чанка или сводки): жёсткие лимиты. */
@@ -648,23 +776,52 @@ function draftSummary(draft) {
 }
 
 /**
- * Сводка результатов чанков: при большом списке — сначала промежуточные
- * сводки половинами (чтобы не выйти за контекст), затем финальная.
+ * Сводка результатов чанков (WP-C): результаты пакуются в группы ≤ REDUCE_MAX_JSON,
+ * каждая группа из ≥ 2 результатов сливается одним вызовом; группы из одного
+ * результата проходят без вызова. Если все группы одиночные (результаты попарно
+ * не помещаются в лимит), каждый результат сжимается отдельным вызовом — иначе
+ * прогресса не будет. Повтор — пока не останется один итог, затем финальное
+ * слияние. Вход каждого вызова под контролем; вызовов меньше, чем при делении
+ * пополам. MAX_LEVELS — страховка от патологического зацикливания.
  */
-async function reduceResults(bid, ctrl, streamOpts, logIt, results) {
+async function reduceResults(bid, ctrl, streamOpts, logIt, results, onBad) {
   let current = results;
-  while (current.length > 1 && JSON.stringify(current).length > REDUCE_MAX_JSON) {
+  let level = 0;
+  const MAX_LEVELS = 12;
+  while (current.length > 1 && level < MAX_LEVELS) {
+    level++;
     if (ctrl.signal.aborted) throw abortError();
-    const half = Math.ceil(current.length / 2);
+    const groups = packIntoGroups(current, REDUCE_MAX_JSON);
+    if (groups.length === 1) break; // всё влезает в одну группу — финальное слияние
     const merged = [];
-    for (let i = 0; i < current.length; i += half) {
-      const part = current.slice(i, i + half);
-      if (part.length === 1) {
-        merged.push(part[0]);
+    const mergeable = groups.some((g) => g.length > 1);
+    if (!mergeable) {
+      // Все группы одиночные: сжимаем каждый результат отдельным вызовом слияния.
+      for (const item of current) {
+        if (ctrl.signal.aborted) throw abortError();
+        const task = promptsRepo.render('import_concept_reduce', { результаты: JSON.stringify([item]) });
+        const raw = await chatJsonOnce({ ...streamOpts, maxTokens: REDUCE_MAX_TOKENS }, task, RETRY_HINT_ANALYSIS, logIt, onBad);
+        if (!raw) throw new Error('Модель не вернула сводку — попробуй ещё раз');
+        merged.push(normalizeAnalysis(raw));
+        sendToWindow('import:progress', {
+          bookId: bid,
+          step: 2,
+          phase: 'reduce',
+          current: merged.length,
+          total: current.length
+        });
+      }
+      current = merged;
+      continue;
+    }
+    for (const group of groups) {
+      if (ctrl.signal.aborted) throw abortError();
+      if (group.length === 1) {
+        merged.push(group[0]); // одиночный результат — вызов не нужен
         continue;
       }
-      const task = promptsRepo.render('import_concept_reduce', { результаты: JSON.stringify(part) });
-      const raw = await chatJsonOnce(streamOpts, task, RETRY_HINT_ANALYSIS, logIt);
+      const task = promptsRepo.render('import_concept_reduce', { результаты: JSON.stringify(group) });
+      const raw = await chatJsonOnce({ ...streamOpts, maxTokens: REDUCE_MAX_TOKENS }, task, RETRY_HINT_ANALYSIS, logIt, onBad);
       if (!raw) throw new Error('Модель не вернула сводку — попробуй ещё раз');
       merged.push(normalizeAnalysis(raw));
       sendToWindow('import:progress', {
@@ -672,7 +829,7 @@ async function reduceResults(bid, ctrl, streamOpts, logIt, results) {
         step: 2,
         phase: 'reduce',
         current: merged.length,
-        total: current.length
+        total: groups.length
       });
     }
     current = merged;
@@ -680,13 +837,86 @@ async function reduceResults(bid, ctrl, streamOpts, logIt, results) {
   if (ctrl.signal.aborted) throw abortError();
   sendToWindow('import:progress', { bookId: bid, step: 2, phase: 'reduce', current: 1, total: 1 });
   const task = promptsRepo.render('import_concept_reduce', { результаты: JSON.stringify(current) });
-  const raw = await chatJsonOnce(streamOpts, task, RETRY_HINT_ANALYSIS, logIt);
+  const raw = await chatJsonOnce({ ...streamOpts, maxTokens: REDUCE_MAX_TOKENS }, task, RETRY_HINT_ANALYSIS, logIt, onBad);
   if (!raw) throw new Error('Модель не вернула сводку по книге — попробуй ещё раз');
   return normalizeAnalysis(raw);
 }
 
+/**
+ * WP-D: контроль полноты. Сырые результаты map-фазы пакуются в группы
+ * ≤ REDUCE_MAX_JSON; каждая группа сверяется с черновиком отдельным вызовом
+ * (промпт import_completeness_check). Возвращает число групп и найденные
+ * дополнения (normalized-объекты; пустые отбрасываются).
+ */
+async function runCompleteness(bid, ctrl, streamOpts, logIt, draft, results, onBad) {
+  const groups = packIntoGroups(results, REDUCE_MAX_JSON);
+  const supplements = [];
+  let done = 0;
+  for (const group of groups) {
+    if (ctrl.signal.aborted) throw abortError();
+    const task = promptsRepo.render('import_completeness_check', {
+      'черновик': JSON.stringify(draft),
+      'результаты': JSON.stringify(group)
+    });
+    const raw = await chatJsonOnce(
+      { ...streamOpts, maxTokens: REDUCE_MAX_TOKENS },
+      task,
+      RETRY_HINT_ANALYSIS,
+      logIt,
+      onBad
+    );
+    if (!raw) throw new Error('Модель не вернула проверку полноты — попробуй ещё раз');
+    done++;
+    sendToWindow('import:progress', {
+      bookId: bid,
+      step: 2,
+      phase: 'check',
+      current: done,
+      total: groups.length
+    });
+    const supp = normalizeAnalysis(raw);
+    const hasContent =
+      supp.characters.length > 0 ||
+      supp.categories.length > 0 ||
+      supp.plotlines.length > 0 ||
+      CONCEPT_FIELDS.some((f) => String(supp.concept[f] || '').trim());
+    if (hasContent) supplements.push(supp);
+  }
+  return { batches: groups.length, supplements };
+}
+
+/** WP-D: контроль полноты включён? opts.completeness приоритетнее дефолта. */
+function completenessEnabled(opts, textChars) {
+  if (opts && typeof opts.completeness === 'boolean') return opts.completeness;
+  return textChars > COMPLETENESS_MIN_CHARS;
+}
+
+/** Сводка отчёта контроля полноты (WP-D) — для события, summary и meta. */
+function completenessReport(batches, supplements) {
+  const characters = supplements.reduce((s, x) => s + x.characters.length, 0);
+  const categories = supplements.reduce((s, x) => s + x.categories.length, 0);
+  const elements = supplements.reduce(
+    (s, x) => s + x.categories.reduce((t, c) => t + (Array.isArray(c.elements) ? c.elements.length : 0), 0),
+    0
+  );
+  const plotlines = supplements.reduce((s, x) => s + x.plotlines.length, 0);
+  const conceptFields = supplements.reduce(
+    (s, x) => s + CONCEPT_FIELDS.filter((f) => String(x.concept[f] || '').trim()).length,
+    0
+  );
+  return {
+    batches,
+    characters,
+    categories,
+    elements,
+    plotlines,
+    conceptFields,
+    supplemented: supplements.length > 0
+  };
+}
+
 /** Основная процедура шага 2 (можно ждать в тестах; в UI — через события). */
-async function runStep2(bid, ctrl, chunks) {
+async function runStep2(bid, ctrl, units, opts = {}) {
   const job = startJob(bid, 2, (getImportInfo(bid) || {}).sourcePath || null);
   let rp = null;
   let model = '';
@@ -707,34 +937,81 @@ async function runStep2(bid, ctrl, chunks) {
       usageLogged = true;
     };
 
-    const results = [];
-    for (let i = 0; i < chunks.length; i++) {
+    // WP-B: чекпоинты — прерванный анализ продолжается с готовых единиц,
+    // а не начинается заново (текст изменился → отпечаток не совпал → заново).
+    const text = getImportedText(bid);
+    const fp = textFingerprint(text);
+    const saved = readMapProgress(bid, fp);
+    const results = saved ? saved.slice() : [];
+
+    for (let i = results.length; i < units.length; i++) {
       if (ctrl.signal.aborted) throw abortError();
+      const unit = units[i];
       sendToWindow('import:progress', {
         bookId: bid,
         step: 2,
         phase: 'chunk',
         current: i + 1,
-        total: chunks.length
+        total: units.length,
+        unit: unit.title
       });
-      const task = promptsRepo.render('import_concept_chunk', { текст: chunks[i] });
-      const raw = await chatJsonOnce(streamOpts, task, RETRY_HINT_ANALYSIS, logIt);
+      const task = promptsRepo.render('import_concept_chunk', {
+        текст: unit.text,
+        'контекст главы': unit.title
+      });
+      const raw = await chatJsonOnce(streamOpts, task, RETRY_HINT_ANALYSIS, logIt, (r) => logDiag(bid, 'map', r));
       if (!raw) {
-        throw new Error(`Модель не вернула корректный JSON-ответ на чанке ${i + 1} — попробуй ещё раз`);
+        throw new Error(
+          `Модель не вернула корректный JSON-ответ на фрагменте «${unit.title}» (${i + 1}/${units.length}) — попробуй ещё раз`
+        );
       }
       results.push(normalizeAnalysis(raw));
+      saveMapProgress(bid, fp, results);
     }
 
-    const draft = await reduceResults(bid, ctrl, streamOpts, logIt, results);
+    let draft = await reduceResults(bid, ctrl, streamOpts, logIt, results, (r) => logDiag(bid, 'reduce', r));
+
+    // WP-D: контроль полноты — после черновика, до записи. Для книг > 150 КЗ
+    // включён по умолчанию (opts.completeness переопределяет); найденное
+    // дополняет черновик финальным слиянием; отчёт — в событии и meta.
+    let report = null;
+    if (completenessEnabled(opts, text.length)) {
+      const { batches, supplements } = await runCompleteness(
+        bid,
+        ctrl,
+        streamOpts,
+        logIt,
+        draft,
+        results,
+        (r) => logDiag(bid, 'check', r)
+      );
+      if (supplements.length) {
+        const task = promptsRepo.render('import_concept_reduce', {
+          результаты: JSON.stringify([draft, ...supplements])
+        });
+        const raw = await chatJsonOnce(
+          { ...streamOpts, maxTokens: REDUCE_MAX_TOKENS },
+          task,
+          RETRY_HINT_ANALYSIS,
+          logIt,
+          (r) => logDiag(bid, 'reduce', r)
+        );
+        if (!raw) throw new Error('Модель не вернула дополненный черновик — попробуй ещё раз');
+        draft = normalizeAnalysis(raw);
+      }
+      report = completenessReport(batches, supplements);
+      metaSet(completenessKey(bid), JSON.stringify({ at: new Date().toISOString(), ...report }));
+    }
 
     metaSet(
       draftKey(bid),
       JSON.stringify({ ...draft, createdAt: new Date().toISOString(), appliedAt: null })
     );
+    metaDel(mapProgressKey(bid));
     finishJob(job.id, 'done');
     const summary = draftSummary(draft);
-    sendToWindow('import:done', { bookId: bid, step: 2, summary });
-    return summary;
+    sendToWindow('import:done', { bookId: bid, step: 2, summary, completeness: report });
+    return report ? { ...summary, completeness: report } : summary;
   } catch (e) {
     const aborted = isAbort(ctrl, e);
     if (!usageLogged) {
@@ -766,36 +1043,36 @@ async function runStep2(bid, ctrl, chunks) {
 }
 
 /** Валидация + запуск шага 2 без ожидания (прогресс — через события). */
-function startAnalysis(bookId) {
+function startAnalysis(bookId, opts = {}) {
   requireReady();
   const bid = requireBook(Number(bookId));
   if (activeRuns.has(bid)) {
     throw new Error('Анализ уже выполняется — дождитесь завершения или остановите его');
   }
   const text = getImportedText(bid);
-  const chunks = chunkText(text);
-  if (!chunks.length) throw new Error('Импортированный текст пуст — выполните шаг 1 заново');
+  const units = buildAnalysisUnits(text);
+  if (!units.length) throw new Error('Импортированный текст пуст — выполните шаг 1 заново');
   const ctrl = new AbortController();
   activeRuns.set(bid, { ctrl, step: 2 });
-  runStep2(bid, ctrl, chunks).catch(() => {
+  runStep2(bid, ctrl, units, opts).catch(() => {
     /* ошибки уже отправлены через import:error */
   });
-  return { started: true, chunks: chunks.length };
+  return { started: true, chunks: units.length };
 }
 
-/** Полныйawait анализа — для smoke-тестов. */
-async function analyzeBook(bookId) {
+/** Полный await анализа — для smoke-тестов. */
+async function analyzeBook(bookId, opts = {}) {
   requireReady();
   const bid = requireBook(Number(bookId));
   if (activeRuns.has(bid)) {
     throw new Error('Анализ уже выполняется — дождитесь завершения или остановите его');
   }
   const text = getImportedText(bid);
-  const chunks = chunkText(text);
-  if (!chunks.length) throw new Error('Импортированный текст пуст — выполните шаг 1 заново');
+  const units = buildAnalysisUnits(text);
+  if (!units.length) throw new Error('Импортированный текст пуст — выполните шаг 1 заново');
   const ctrl = new AbortController();
   activeRuns.set(bid, { ctrl, step: 2 });
-  return runStep2(bid, ctrl, chunks);
+  return runStep2(bid, ctrl, units, opts);
 }
 
 /** Остановка активной ИИ-операции книги (шаг 2 или 4). */
@@ -1442,7 +1719,10 @@ function registerIpc(ipcMain) {
   ipcMain.handle('import:import-text', (_e, bookId, filePath) => importText(bookId, filePath));
   ipcMain.handle('import:get-state', (_e, bookId) => getState(bookId));
   ipcMain.handle('import:estimate', (_e, bookId) => estimateAnalysis(bookId));
-  ipcMain.handle('import:analyze', (_e, bookId) => startAnalysis(bookId));
+  // WP-A: какой провайдер будет выполнять задачи анализа (для отображения
+  // во вкладке импорта до запуска).
+  ipcMain.handle('import:task-provider', () => aiCore.taskProviderInfo());
+  ipcMain.handle('import:analyze', (_e, bookId, opts) => startAnalysis(bookId, opts));
   ipcMain.handle('import:cancel', (_e, bookId) => cancelRun(bookId));
   ipcMain.handle('import:get-draft', (_e, bookId) => getDraft(bookId));
   ipcMain.handle('import:apply-draft', (_e, bookId, selection) => applyDraft(bookId, selection));
@@ -1485,11 +1765,17 @@ module.exports = {
   parseDocx,
   unzipEntry,
   chunkText,
+  buildAnalysisUnits,
+  textFingerprint,
+  packIntoGroups,
   distributeText,
   quoteToRegex,
   normalizeAnalysis,
   normalizeSceneList,
   CHUNK_SIZE,
   MIN_TEXT_CHARS,
-  MAX_TEXT_CHARS
+  MAX_TEXT_CHARS,
+  REDUCE_MAX_JSON,
+  REDUCE_MAX_TOKENS,
+  COMPLETENESS_MIN_CHARS
 };

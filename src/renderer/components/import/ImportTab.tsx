@@ -27,9 +27,11 @@ type StepId = 1 | 2 | 3 | 4;
 
 interface ProgressInfo {
   step: number;
-  phase: 'chunk' | 'reduce' | 'chapter';
+  phase: 'chunk' | 'reduce' | 'check' | 'chapter';
   current: number;
   total: number;
+  /** WP-B: заголовок единицы анализа (глава) — для человекочитаемого прогресса. */
+  unit?: string;
 }
 
 const STEP_LABELS: Record<StepId, string> = {
@@ -42,6 +44,13 @@ const STEP_LABELS: Record<StepId, string> = {
 function formatNum(n: number): string {
   return n.toLocaleString('ru-RU');
 }
+
+// WP-A: подписи провайдеров для строки «Провайдер задачи».
+const PROVIDER_LABELS: Record<string, string> = {
+  openrouter: 'OpenRouter (облако)',
+  ollama: 'Ollama (локально)',
+  openai: 'Локальный сервер (OpenAI-совместимый)'
+};
 
 export default function ImportTab({ book }: ImportTabProps) {
   const [state, setState] = useState<ImportState | null>(null);
@@ -57,6 +66,12 @@ export default function ImportTab({ book }: ImportTabProps) {
   const [draftOpen, setDraftOpen] = useState(false);
   const [draft, setDraft] = useState<ImportDraft | null>(null);
   const [applyingDraft, setApplyingDraft] = useState(false);
+  // WP-A: провайдер, который будет выполнять задачи анализа (показываем до запуска).
+  const [taskProvider, setTaskProvider] = useState<api.ImportTaskProviderInfo | null>(null);
+  // WP-D: контроль полноты. null — значение по умолчанию (включён для книг > 150 КЗ);
+  // булево — явное решение автора (чекбокс в диалоге оценки).
+  const [completenessOverride, setCompletenessOverride] = useState<boolean | null>(null);
+  const [completenessReport, setCompletenessReport] = useState<api.ImportCompletenessReport | null>(null);
 
   // Шаг 3: предпросмотр глав и подтверждение замены.
   const [chaptersOpen, setChaptersOpen] = useState(false);
@@ -105,11 +120,27 @@ export default function ImportTab({ book }: ImportTabProps) {
     void reloadTree();
   }, [reload, reloadTree]);
 
+  // WP-A: Какой провайдер выполнит задачи анализа (видно до запуска).
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const tp = await api.getImportTaskProvider();
+        if (!cancelled && mounted.current) setTaskProvider(tp);
+      } catch {
+        /* не критично — строка просто не покажется */
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [book.id]);
+
   // События импорта (шаг 2 шлёт прогресс и завершение; шаг 4 — только прогресс).
   useEffect(() => {
     const offProgress = api.onImportProgress((p) => {
       if (p.bookId !== book.id || !mounted.current) return;
-      setProgress({ step: p.step, phase: p.phase, current: p.current, total: p.total });
+      setProgress({ step: p.step, phase: p.phase, current: p.current, total: p.total, unit: p.unit });
       if (p.step === 4) setSceneBusy(true);
     });
     const offDone = api.onImportDone((p) => {
@@ -117,6 +148,7 @@ export default function ImportTab({ book }: ImportTabProps) {
       if (p.step === 2) {
         setAnalyzing(false);
         setProgress(null);
+        setCompletenessReport(p.completeness ?? null);
         setNotice('Анализ книги завершён — черновик готов к предпросмотру.');
         void reload();
       }
@@ -178,14 +210,21 @@ export default function ImportTab({ book }: ImportTabProps) {
     }
   };
 
+  // WP-D: по умолчанию проверка полноты включена для книг > 150 КЗ
+  // (зеркало COMPLETENESS_MIN_CHARS в main/import.js).
+  const completenessDefault = (state?.info?.chars ?? 0) > 150000;
+
   const startAnalysis = async () => {
     setEstimateOpen(false);
     setError(null);
     setNotice(null);
     setAnalyzing(true);
     setProgress(null);
+    setCompletenessReport(null);
     try {
-      await api.startImportAnalysis(book.id);
+      await api.startImportAnalysis(book.id, {
+        completeness: completenessOverride ?? completenessDefault
+      });
       // Прогресс и завершение придут событиями import:progress / import:done.
     } catch (e) {
       setAnalyzing(false);
@@ -407,8 +446,12 @@ export default function ImportTab({ book }: ImportTabProps) {
   };
 
   const progressText = (p: ProgressInfo): string => {
-    if (p.phase === 'chunk') return `Чанк ${p.current}/${p.total}`;
+    if (p.phase === 'chunk') {
+      // WP-B: единицы анализа — главы; показываем заголовок главы и счётчик.
+      return p.unit ? `${p.unit} (${p.current}/${p.total})` : `Часть ${p.current}/${p.total}`;
+    }
     if (p.phase === 'reduce') return 'Сводка результатов анализа…';
+    if (p.phase === 'check') return `Проверка полноты (${p.current}/${p.total})…`;
     return `Глава ${p.current}/${p.total}`;
   };
 
@@ -485,6 +528,16 @@ export default function ImportTab({ book }: ImportTabProps) {
           персонажей и сюжетные линии. Черновик можно просмотреть и записать в книгу только
           после подтверждения.
         </p>
+        {/* WP-A: какой провайдер выполнит анализ (видно до запуска). */}
+        {taskProvider && (
+          <p className={taskProvider.ok ? 'panel-hint' : 'status-err'}>
+            {taskProvider.ok
+              ? `Провайдер задачи: ${
+                  PROVIDER_LABELS[taskProvider.provider || ''] || taskProvider.provider
+                } · ${taskProvider.model}`
+              : `Провайдер задачи недоступен: ${taskProvider.error}`}
+          </p>
+        )}
         {analyzing ? (
           <div className="row row--between">
             <span className="gen__status" role="status">
@@ -517,6 +570,15 @@ export default function ImportTab({ book }: ImportTabProps) {
             В черновике: концепция — {state.draft.conceptFields} полей; мир — {state.draft.categories}{' '}
             категорий / {state.draft.elements} элементов; персонажей — {state.draft.characters};
             сюжетных линий — {state.draft.plotlines}.
+          </p>
+        )}
+        {/* WP-D: отчёт проверки полноты последнего анализа. */}
+        {completenessReport && (
+          <p className="panel-hint">
+            Проверка полноты: сверено групп — {completenessReport.batches};{' '}
+            {completenessReport.supplemented
+              ? `дополнено: персонажей — ${completenessReport.characters}, категорий — ${completenessReport.categories} (${completenessReport.elements} элементов), сюжетных линий — ${completenessReport.plotlines}${completenessReport.conceptFields ? `, полей концепции — ${completenessReport.conceptFields}` : ''}.`
+              : 'пропусков не найдено.'}
           </p>
         )}
       </section>
@@ -657,6 +719,22 @@ export default function ImportTab({ book }: ImportTabProps) {
             Точный расход зависит от модели. Фактический расход будет виден в журнале ИИ после
             завершения.
           </p>
+          {/* WP-D: контроль полноты — для книг > 150 КЗ включён по умолчанию. */}
+          <label className="sync__item">
+            <input
+              type="checkbox"
+              checked={completenessOverride ?? completenessDefault}
+              onChange={(e) => setCompletenessOverride(e.target.checked)}
+              disabled={analyzing}
+            />
+            <span className="sync__item-text">
+              Проверять полноту черновика: сверить его с результатами анализа всех частей книги и
+              дополнить упущенное
+              {completenessOverride === null && completenessDefault
+                ? ' (включено — книга крупная)'
+                : ''}
+            </span>
+          </label>
           <div className="row row--end">
             <button
               type="button"

@@ -978,6 +978,12 @@ export interface AiSettingsConfig {
   /** Адрес локального OpenAI-совместимого сервера или свой адрес Ollama (WP9). */
   local_base_url: string | null;
   price_tier: AiPriceTier;
+  /**
+   * WP-A (план импорта больших книг): разрешение облачных провайдеров.
+   * Хранится в meta (по умолчанию — false, local-first). Пока false,
+   * OpenRouter исключается из цепочек выбора провайдеров.
+   */
+  allow_cloud: boolean;
 }
 
 /** Результат ai:settings-get: настройки + состояние шифрования и ключа. */
@@ -1855,18 +1861,50 @@ export interface ImportEstimate {
   estimatedCompletionTokens: number;
 }
 
+/** WP-A: провайдер, выполняющий задачи ИИ (строка «Провайдер задачи»). */
+export interface ImportTaskProviderInfo {
+  ok: boolean;
+  provider?: string;
+  model?: string;
+  allowCloud?: boolean;
+  error?: string;
+}
+
+/** Опции запуска анализа шага 2 (WP-B/WP-D). */
+export interface ImportAnalyzeOptions {
+  /** Контроль полноты черновика по сырым результатам (включён для книг > 150 КЗ). */
+  completeness?: boolean;
+}
+
 export interface ImportProgressEvent {
   bookId: number;
   step: number;
-  phase: 'chunk' | 'reduce' | 'chapter';
+  phase: 'chunk' | 'reduce' | 'check' | 'chapter';
   current: number;
   total: number;
+  /** WP-B: заголовок единицы анализа (главы) — для человекочитаемого прогресса. */
+  unit?: string;
+}
+
+/** WP-D: отчёт контроля полноты черновика (сверка с сырыми результатами анализа). */
+export interface ImportCompletenessReport {
+  /** Сколько групп результатов анализа сверено с черновиком. */
+  batches: number;
+  characters: number;
+  categories: number;
+  elements: number;
+  plotlines: number;
+  conceptFields: number;
+  /** Были ли найдены и записаны дополнения (иначе — пропусков нет). */
+  supplemented: boolean;
 }
 
 export interface ImportDoneEvent {
   bookId: number;
   step: number;
   summary?: ImportDraftSummary;
+  /** WP-D: отчёт проверки полноты (null, если проверка не выполнялась). */
+  completeness?: ImportCompletenessReport | null;
 }
 
 export interface ImportErrorEvent {
@@ -1941,7 +1979,9 @@ interface BookImportApi {
   }>;
   getState: (bookId: number) => Promise<ImportState>;
   estimate: (bookId: number) => Promise<ImportEstimate>;
-  analyze: (bookId: number) => Promise<{ started: boolean; chunks: number }>;
+  /** WP-A: провайдер, который будет выполнять задачи анализа (без запуска). */
+  taskProvider: () => Promise<ImportTaskProviderInfo>;
+  analyze: (bookId: number, opts?: ImportAnalyzeOptions) => Promise<{ started: boolean; chunks: number }>;
   cancel: (bookId: number) => Promise<{ stopped: boolean }>;
   getDraft: (bookId: number) => Promise<ImportDraft | null>;
   applyDraft: (bookId: number, selection: ImportDraftSelection) => Promise<ImportApplyResult>;
@@ -1990,9 +2030,15 @@ export const getImportState = (bookId: number): Promise<ImportState> =>
 export const estimateImportAnalysis = (bookId: number): Promise<ImportEstimate> =>
   requireBookImport().estimate(bookId);
 
+/** WP-A: провайдер, который будет выполнять задачи анализа (без запуска). */
+export const getImportTaskProvider = (): Promise<ImportTaskProviderInfo> =>
+  requireBookImport().taskProvider();
+
 /** Шаг 2: запуск ИИ-анализа (прогресс — через onImportProgress). */
-export const startImportAnalysis = (bookId: number): Promise<{ started: boolean; chunks: number }> =>
-  requireBookImport().analyze(bookId);
+export const startImportAnalysis = (
+  bookId: number,
+  opts?: ImportAnalyzeOptions
+): Promise<{ started: boolean; chunks: number }> => requireBookImport().analyze(bookId, opts);
 
 /** Остановка активной ИИ-операции импорта (шаг 2 или 4). */
 export const cancelImportRun = (bookId: number): Promise<{ stopped: boolean }> =>
