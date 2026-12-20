@@ -3,6 +3,10 @@
 // ============================================================================
 // live-import.mjs — РУЧНАЯ ПРОВЕРКА МАСТЕРА ИМПОРТА НА РЕАЛЬНОМ ТЕКСТЕ
 // (хвост WP11, план фазы 2 §WP11; живые прогоны с реальной моделью).
+// Одновременно — скрипт приёмки WP-E плана «импорт больших книг»: полный
+// end-to-end прогон книги 400–500 КЗ через конвейер WP-A–D (единицы по главам,
+// чекпоинты map-фазы, упаковка слияния в группы ≤ REDUCE_MAX_JSON с лимитом
+// ответа, контроль полноты черновика, явный локальный провайдер).
 //
 // В отличие от smoke-import (мок-сервер Ollama), скрипт гоняет ПРОИЗВОДСТВЕННЫЙ
 // код мастера импорта (import.js + prompts.js + structure.js + world.js +
@@ -150,7 +154,8 @@ async function main() {
       send: (channel, payload) => {
         events.push({ at: ts(), channel, payload });
         if (channel === 'import:progress') {
-          log(`[${ts()}] прогресс: шаг ${payload.step}/${payload.phase} ${payload.current}/${payload.total}`);
+          const unit = payload.unit ? ` — ${payload.unit}` : '';
+          log(`[${ts()}] прогресс: шаг ${payload.step}/${payload.phase} ${payload.current}/${payload.total}${unit}`);
         } else if (channel === 'import:done') {
           log(`[${ts()}] шаг ${payload.step} завершён: ${JSON.stringify(payload.summary || {})}`);
         } else if (channel === 'import:error') {
@@ -161,6 +166,14 @@ async function main() {
   };
   imp.configure({ db: dbh, windowGetter: () => fakeWin, ollamaBaseUrl: null, dialog: null });
   aiSettings.save({ provider: 'openai', local_base_url: STRATA_BASE, text_model: STRATA_MODEL, reasoning_level: 'medium' });
+
+  // WP-A: провайдер задачи ясен до запуска (критерий приёмки §7.3). Провайдер
+  // 'openai' — локальный сервер Strata; настройка «Разрешить облачных
+  // провайдеров» (по умолчанию выкл) его не затрагивает — облако не используется.
+  const tp = ai.taskProviderInfo();
+  check('провайдер задачи определён до запуска', tp.ok === true && tp.provider === 'openai',
+    tp.ok ? `${tp.provider} / ${tp.model} / облако: ${tp.allowCloud ? 'вкл' : 'выкл'}` : String(tp.error));
+  report.providerInfo = tp;
 
   const book = library.createBook({ title: `Живая проверка: ${path.basename(filePath)}`, seriesId: null });
   const bid = book.id;
@@ -181,7 +194,10 @@ async function main() {
     saveReport();
 
     // --- Шаг 2: map-reduce анализ (реальная модель) ---------------------------
-    log(`[${ts()}] ШАГ 2: анализ текста моделью ${STRATA_MODEL} (${r1.chunks} чанков)…`);
+    // WP-B: единицы анализа = главы (одна глава = один чанк; главы больше
+    // CHUNK_SIZE дорезаются с суффиксом «(часть N)»).
+    const units = imp.buildAnalysisUnits(imp.getImportedText(bid));
+    log(`[${ts()}] ШАГ 2: анализ текста моделью ${STRATA_MODEL} (единиц анализа: ${units.length}, размеров: ${units.map((u) => u.text.length).join(', ')})…`);
     t = Date.now();
     let draftSummaryData = null;
     let applied = null;
@@ -197,6 +213,17 @@ async function main() {
           draftSummaryData.plotlines >= 1,
         `концепция: ${draftSummaryData?.conceptFields}/8 полей, мир: ${draftSummaryData?.categories} кат./${draftSummaryData?.elements} эл., персонажей: ${draftSummaryData?.characters}, линий: ${draftSummaryData?.plotlines}`
       );
+      // WP-D: контроль полноты — для книг > 150 КЗ включается автоматически.
+      const ckProg = events.filter((e) => e.channel === 'import:progress' && e.payload.phase === 'check');
+      check('полнота: события прогресса проверки', ckProg.length >= 1, `${ckProg.length} батч(ей)`);
+      check('полнота: отчёт в summary', !!draftSummaryData && !!draftSummaryData.completeness && typeof draftSummaryData.completeness.batches === 'number', JSON.stringify(draftSummaryData && draftSummaryData.completeness));
+      const done2 = events.find((e) => e.channel === 'import:done' && e.payload.step === 2);
+      check('полнота: отчёт в событии import:done', !!done2 && !!done2.payload.completeness, '');
+      const repRow = dbh.prepare('SELECT value FROM meta WHERE key = ?').get(`import.completeness.${bid}`);
+      check('полнота: отчёт в meta (import.completeness)', !!repRow, '');
+      // WP-B: после успешного шага 2 чекпоинт map-фазы очищен (продолжать нечего).
+      const cpRow = dbh.prepare('SELECT value FROM meta WHERE key = ?').get(`import.mapProgress.${bid}`);
+      check('чекпоинт: map-фаза очищена после успеха', !cpRow, '');
       // Подтверждение автора (как в диалоге с чекбоксами — всё включено):
       applied = imp.applyDraft(bid, { concept: true, world: true, characters: true, plotlines: true });
       report.steps.applyDraft = applied;
