@@ -1,0 +1,233 @@
+'use strict';
+// ============================================================================
+// Настройки ИИ (WP5): репозиторий model_config (одна строка id=1) и журнал
+// расхода ai_usage. Ключи API живут не здесь, а в secrets.js (DPAPI).
+// ТЗ 5.1.11, 4.3.
+// ============================================================================
+
+const REASONING_LEVELS = new Set(['low', 'medium', 'high']);
+// WP9: 'openai' — локальный/внешний сервер с OpenAI-совместимым API.
+const PROVIDERS = new Set(['openrouter', 'ollama', 'mixed', 'openai']);
+const PRICE_TIERS = new Set(['budget', 'standard', 'premium']);
+
+let dbh = null;
+
+function configure({ db }) {
+  dbh = db;
+}
+
+function requireReady() {
+  if (!dbh) throw new Error('ai/settings: не настроен (configure не вызван)');
+}
+
+function defaults() {
+  return {
+    text_model: 'auto',
+    image_model: null,
+    tts_model: null,
+    tts_base_url: null,
+    router_model: null,
+    context_model: null,
+    fallback_model: null,
+    reasoning_level: 'medium',
+    provider: 'openrouter',
+    local_base_url: null,
+    price_tier: 'standard'
+  };
+}
+
+/** Нормализация адреса локального сервера (WP9): пустое → null, иначе URL. */
+function normalizeBaseUrl(value) {
+  if (value == null) return null;
+  const s = String(value).trim().replace(/\/+$/, '');
+  if (!s) return null;
+  if (!/^https?:\/\/\S+$/i.test(s)) {
+    throw new Error('Адрес сервера должен начинаться с http:// или https://');
+  }
+  return s;
+}
+
+/** Текущая конфигурация (строка гарантированно существует — схема её создаёт). */
+function get() {
+  requireReady();
+  const row = dbh.prepare('SELECT * FROM model_config WHERE id = 1').get();
+  if (!row) return defaults();
+  return {
+    text_model: row.text_model,
+    image_model: row.image_model,
+    tts_model: row.tts_model ?? null,
+    tts_base_url: row.tts_base_url ?? null,
+    router_model: row.router_model,
+    context_model: row.context_model,
+    fallback_model: row.fallback_model,
+    reasoning_level: row.reasoning_level,
+    provider: row.provider,
+    local_base_url: row.local_base_url ?? null,
+    price_tier: row.price_tier
+  };
+}
+
+/** Сохранение конфигурации (только белые списки полей). */
+function save(data) {
+  requireReady();
+  const cur = get();
+  const next = { ...cur };
+  if (data.text_model !== undefined) next.text_model = String(data.text_model || 'auto').trim() || 'auto';
+  if (data.router_model !== undefined) next.router_model = data.router_model == null ? null : String(data.router_model).trim() || null;
+  if (data.image_model !== undefined) next.image_model = data.image_model == null ? null : String(data.image_model).trim() || null;
+  // WP15: облачный TTS — модель озвучки и адрес источника (О1: источник настраиваемый).
+  if (data.tts_model !== undefined) next.tts_model = data.tts_model == null ? null : String(data.tts_model).trim() || null;
+  if (data.tts_base_url !== undefined) next.tts_base_url = normalizeBaseUrl(data.tts_base_url);
+  if (data.context_model !== undefined) next.context_model = data.context_model == null ? null : String(data.context_model).trim() || null;
+  if (data.fallback_model !== undefined) next.fallback_model = data.fallback_model == null ? null : String(data.fallback_model).trim() || null;
+  if (data.reasoning_level !== undefined) {
+    if (!REASONING_LEVELS.has(data.reasoning_level)) throw new Error('Недопустимый уровень рассуждений');
+    next.reasoning_level = data.reasoning_level;
+  }
+  if (data.provider !== undefined) {
+    if (!PROVIDERS.has(data.provider)) throw new Error('Недопустимый провайдер');
+    next.provider = data.provider;
+  }
+  if (data.local_base_url !== undefined) {
+    // WP9: адрес локального OpenAI-совместимого сервера (или свой адрес Ollama).
+    next.local_base_url = normalizeBaseUrl(data.local_base_url);
+  }
+  if (data.price_tier !== undefined) {
+    if (!PRICE_TIERS.has(data.price_tier)) throw new Error('Недопустимый ценовой пресет');
+    next.price_tier = data.price_tier;
+  }
+  dbh
+    .prepare(
+      `UPDATE model_config
+          SET text_model = ?, router_model = ?, image_model = ?,
+              tts_model = ?, tts_base_url = ?,
+              context_model = ?, fallback_model = ?,
+              reasoning_level = ?, provider = ?, local_base_url = ?, price_tier = ?,
+              updated_at = datetime('now')
+        WHERE id = 1`
+    )
+    .run(
+      next.text_model,
+      next.router_model,
+      next.image_model,
+      next.tts_model,
+      next.tts_base_url,
+      next.context_model,
+      next.fallback_model,
+      next.reasoning_level,
+      next.provider,
+      next.local_base_url,
+      next.price_tier
+    );
+  return get();
+}
+
+/** Запись в журнал расхода (ТЗ 5.1.11: токены/запросы вместо кредитов). */
+function logUsage({ bookId, subsystem, provider, model, promptTokens, completionTokens, ok }) {
+  requireReady();
+  dbh
+    .prepare(
+      `INSERT INTO ai_usage (book_id, subsystem, provider, model, prompt_tokens, completion_tokens, ok)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      bookId ?? null,
+      subsystem,
+      provider,
+      String(model || 'unknown'),
+      Math.max(0, Math.round(promptTokens || 0)),
+      Math.max(0, Math.round(completionTokens || 0)),
+      ok ? 1 : 0
+    );
+}
+
+/** Сводка расхода по книге (для индикации; полный экран — WP8). */
+function usageSummary(bookId) {
+  requireReady();
+  const totals = dbh
+    .prepare(
+      `SELECT COUNT(*) AS requests,
+              SUM(ok) AS ok_count,
+              COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+              COALESCE(SUM(completion_tokens), 0) AS completion_tokens
+         FROM ai_usage
+        WHERE book_id = ?`
+    )
+    .get(Number(bookId));
+  const byProvider = dbh
+    .prepare(
+      `SELECT provider, COUNT(*) AS requests,
+              COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS tokens
+         FROM ai_usage
+        WHERE book_id = ?
+        GROUP BY provider`
+    )
+    .all(Number(bookId));
+  return { ...totals, byProvider };
+}
+
+/** Сводка расхода по ВСЕМ книгам (WP8, ТЗ 5.1.13: журнал расхода). */
+function usageAll() {
+  requireReady();
+  const totals = dbh
+    .prepare(
+      `SELECT COUNT(*) AS requests,
+              SUM(ok) AS ok_count,
+              COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+              COALESCE(SUM(completion_tokens), 0) AS completion_tokens
+         FROM ai_usage`
+    )
+    .get();
+  const byBook = dbh
+    .prepare(
+      `SELECT COALESCE(u.book_id, 0) AS book_id,
+              COALESCE(b.title, '(без книги)') AS book_title,
+              COUNT(*) AS requests,
+              COALESCE(SUM(u.prompt_tokens + u.completion_tokens), 0) AS tokens
+         FROM ai_usage u
+         LEFT JOIN book b ON b.id = u.book_id
+        GROUP BY u.book_id
+        ORDER BY tokens DESC`
+    )
+    .all();
+  const bySubsystem = dbh
+    .prepare(
+      `SELECT subsystem, COUNT(*) AS requests,
+              COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS tokens
+         FROM ai_usage
+        GROUP BY subsystem
+        ORDER BY tokens DESC`
+    )
+    .all();
+  return { ...totals, byBook, bySubsystem };
+}
+
+/** Последние записи журнала расхода (WP8). */
+function usageRecent(limit = 50) {
+  requireReady();
+  const n = Math.min(Math.max(1, Number(limit) || 50), 500);
+  return dbh
+    .prepare(
+      `SELECT u.id, u.book_id, COALESCE(b.title, '') AS book_title, u.subsystem,
+              u.provider, u.model, u.prompt_tokens, u.completion_tokens, u.ok, u.created_at
+         FROM ai_usage u
+         LEFT JOIN book b ON b.id = u.book_id
+        ORDER BY u.id DESC
+        LIMIT ?`
+    )
+    .all(n);
+}
+
+module.exports = {
+  configure,
+  defaults,
+  get,
+  save,
+  logUsage,
+  usageSummary,
+  usageAll,
+  usageRecent,
+  REASONING_LEVELS,
+  PROVIDERS,
+  PRICE_TIERS
+};

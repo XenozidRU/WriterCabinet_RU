@@ -1,0 +1,15 @@
+node_modules/
+dist/
+release/
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# Локальные ключи и секреты (не коммитить)
+.env
+.env.*
+
+# Служебные логи и временные артефакты
+studio-out.txt
+dist-build.log

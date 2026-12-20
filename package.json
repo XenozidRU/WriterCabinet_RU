@@ -1,0 +1,124 @@
+{
+  "name": "kabir-cabinet",
+  "productName": "Кабинет Кабира",
+  "version": "0.3.0",
+  "description": "«Кабинет Кабира» — локальное десктоп-приложение для написания книг с ИИ-помощью (этап 0: каркас)",
+  "main": "src/main/main.js",
+  "private": true,
+  "author": "Кабинет Кабира (личный проект)",
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit",
+    "start": "npm run build && electron .",
+    "smoke": "node scripts/smoke-db.mjs",
+    "smoke-library": "node scripts/smoke-library.mjs",
+    "smoke-structure": "node scripts/smoke-structure.mjs",
+    "smoke-world": "node scripts/smoke-world.mjs",
+    "smoke-ai": "node scripts/smoke-ai.mjs",
+    "smoke-gen": "node scripts/smoke-gen.mjs",
+    "smoke-prompts": "node scripts/smoke-prompts.mjs",
+    "smoke-rag": "node scripts/smoke-rag.mjs",
+    "smoke-provider": "node scripts/smoke-provider.mjs",
+    "smoke-wp8": "node scripts/smoke-wp8.mjs",
+    "smoke-sync": "node scripts/smoke-sync.mjs",
+    "smoke-import": "node scripts/smoke-import.mjs",
+    "smoke-studio": "node scripts/smoke-studio.mjs",
+    "smoke-migrations": "node scripts/smoke-migrations.mjs",
+    "smoke-audio": "node scripts/smoke-audio.mjs",
+    "smoke-tts": "node scripts/smoke-tts.mjs",
+    "smoke-narration": "node scripts/smoke-narration.mjs",
+    "smoke-voicegen": "node scripts/smoke-voicegen.mjs",
+    "smoke-music": "node scripts/smoke-music.mjs",
+    "live-check": "node scripts/live-check.mjs",
+    "check-wp4": "electron scripts/check-wp4.js",
+    "check-wp5": "electron scripts/check-wp5.js",
+    "check-wp8": "electron scripts/check-wp8.js",
+    "check-phase2": "electron scripts/check-phase2.js",
+    "check-audio": "electron scripts/check-audio.js",
+    "sync-schema": "node scripts/sync-schema.mjs",
+    "check-menu": "electron scripts/check-menu.js",
+    "icon": "node scripts/make-icon.mjs",
+    "dist": "npm run build && electron-builder --win"
+  },
+  "dependencies": {
+    "@breezystack/lamejs": "^1.2.7",
+    "@tiptap/pm": "^3.35.2",
+    "@tiptap/react": "^3.35.2",
+    "@tiptap/starter-kit": "^3.35.2",
+    "@xyflow/react": "^13.1.0",
+    "better-sqlite3": "^13.2.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "sqlite-vec": "^0.1.9"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "^6.3.1",
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.2"
+  },
+  "build": {
+    "appId": "ru.kabir.cabinet",
+    "productName": "Кабинет Кабира",
+    "directories": {
+      "output": "dist/installer",
+      "buildResources": "build"
+    },
+    "files": [
+      "dist/renderer/**/*",
+      "src/main/**/*",
+      "schema/**/*",
+      "package.json",
+      "node_modules/better-sqlite3/**/*",
+      "node_modules/node-addon-api/**/*",
+      "node_modules/@breezystack/lamejs/**/*",
+      "node_modules/sqlite-vec/**/*",
+      "node_modules/sqlite-vec-windows-x64/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "schema",
+        "to": "schema"
+      }
+    ],
+    "asar": true,
+    "asarUnpack": [
+      "**/*.node",
+      "**/*.dll"
+    ],
+    "npmRebuild": false,
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "perMachine": false,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Кабинет Кабира",
+      "deleteAppDataOnUninstall": false
+    },
+    "portable": {
+      "requestExecutionLevel": "user"
+    }
+  }
+}
