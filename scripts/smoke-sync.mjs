@@ -282,6 +282,24 @@ try {
   check('extractJson: мусор → null', syncMod.extractJson('просто текст') === null);
   check('extractJson: битый JSON → null', syncMod.extractJson('{"a": }') === null);
 
+  // WP-E: починка типичных дефектов длинных ответов модели.
+  check(
+    'extractJson: висячая запятая перед } чинится',
+    syncMod.extractJson('{"a":1,}').a === 1 && syncMod.extractJson('{"a":1,"b":[1,2,]}').b.length === 2
+  );
+  check(
+    'extractJson: сырой перенос строки в строке чинится',
+    syncMod.extractJson('{"a":"первая\nвторая"}').a === 'первая\nвторая'
+  );
+  check(
+    'extractJson: починка не трогает запятые внутри строк',
+    syncMod.extractJson('{"a":"x,}","b":1,}').a === 'x,}' && syncMod.extractJson('{"a":"x,}","b":1,}').b === 1
+  );
+  check(
+    'extractJson: починка не выдумывает структуру из мусора',
+    syncMod.extractJson('{"a" 1}') === null
+  );
+
   // ==========================================================================
   // 5. Валидация входа
   // ==========================================================================

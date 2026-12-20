@@ -233,9 +233,87 @@ function buildSnapshot(bookId) {
 // --- Разбор ответа модели --------------------------------------------------------------
 
 /**
+ * Починка типичных дефектов JSON-фрагмента в длинных ответах модели (WP-E):
+ * висячие запятые перед закрывающими скобками и сырые управляющие символы
+ * внутри строковых значений (JSON их запрещает, и JSON.parse падает).
+ * Обход учитывает строковые литералы: запятые и управляющие символы внутри
+ * них не трогаются. Возвращает новую строку; дефектов нет — исходную.
+ * @param {string} src
+ * @returns {string}
+ */
+function repairJsonText(src) {
+  const s = String(src || '');
+  let out = '';
+  let inStr = false;
+  let esc = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (inStr) {
+      if (esc) {
+        esc = false;
+        out += ch;
+      } else if (ch === '\\') {
+        esc = true;
+        out += ch;
+      } else if (ch === '"') {
+        inStr = false;
+        out += ch;
+      } else if (ch < ' ') {
+        // Сырой управляющий символ внутри строки — экранируем.
+        if (ch === '\n') out += '\\n';
+        else if (ch === '\r') out += '\\r';
+        else if (ch === '\t') out += '\\t';
+        else out += '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0');
+      } else {
+        out += ch;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+      out += ch;
+      continue;
+    }
+    if (ch === ',') {
+      // Висячая запятая: пропускаем, если после пробелов идёт } или ].
+      let j = i + 1;
+      while (j < s.length && (s[j] === ' ' || s[j] === '\n' || s[j] === '\r' || s[j] === '\t')) j++;
+      if (j < s.length && (s[j] === '}' || s[j] === ']')) continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+/**
+ * Разбор JSON-объекта из фрагмента с одной попыткой починки (repairJsonText).
+ * @param {string} slice
+ * @returns {object | null}
+ */
+function parseObjectSlice(slice) {
+  try {
+    const obj = JSON.parse(slice);
+    if (obj && typeof obj === 'object' && !Array.isArray(obj)) return obj;
+  } catch {
+    /* первый проход не разобрал */
+  }
+  const repaired = repairJsonText(slice);
+  if (repaired !== slice) {
+    try {
+      const obj = JSON.parse(repaired);
+      if (obj && typeof obj === 'object' && !Array.isArray(obj)) return obj;
+    } catch {
+      /* починка не помогла */
+    }
+  }
+  return null;
+}
+
+/**
  * Толерантное извлечение JSON-объекта из ответа модели: снимает markdown-
  * ограждение, вырезает первый сбалансированный объект (учитывая строки и
- * экранирование кавычек). Возвращает объект или null.
+ * экранирование кавычек), при неудаче пробует починить типичные дефекты.
+ * Возвращает объект или null.
  * @param {string} text
  * @returns {object | null}
  */
@@ -264,12 +342,8 @@ function extractJson(text) {
       else if (ch === '}') {
         depth--;
         if (depth === 0) {
-          try {
-            const obj = JSON.parse(src.slice(start, i + 1));
-            if (obj && typeof obj === 'object' && !Array.isArray(obj)) return obj;
-          } catch {
-            /* не разобралось — выходим из этого кандидата */
-          }
+          const obj = parseObjectSlice(src.slice(start, i + 1));
+          if (obj) return obj;
           break;
         }
       }

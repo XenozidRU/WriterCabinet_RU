@@ -194,6 +194,9 @@ const mockState = {
   // WP-C (тест многослойного слияния): вместо обычного — крупный ответ map-фазы
   // с bio персонажей, повторённым N раз (размер результата ∝ N).
   bigChunkRepeats: null,
+  // WP-E (тест фолбэка слияния): провалить N запросов слияния (включая повторы)
+  // мусорным ответом — импорт должен выжить за счёт деления группы пополам.
+  failReduceCount: 0,
   lastReduceOptions: null, // options последнего запроса слияния (num_predict)
   lastMapOptions: null, // options последнего map-запроса (должно быть без num_predict)
   lastSceneAnswer: null,
@@ -263,6 +266,19 @@ const server = http.createServer((req, res) => {
       if (mockState.failUnitTitle) {
         const allTextFail = messages.map((m) => String(m.content || '')).join('\n');
         if (allTextFail.includes(mockState.failUnitTitle)) {
+          mockState.badResponses++;
+          write({ message: { role: 'assistant', content: 'Не JSON, а просто текст.' }, done: false });
+          return finish();
+        }
+      }
+
+      // WP-E (тест фолбэка слияния): провалить N запросов слияния (исходный и
+      // повтор) мусором — слияние группы обязано выжить через деление пополам.
+      // Повтор узнаётся по исходной задаче в messages[0] (см. failUnitTitle).
+      if (mockState.failReduceCount > 0) {
+        const allTextReduce = messages.map((m) => String(m.content || '')).join('\n');
+        if (allTextReduce.includes('== Результаты анализа фрагментов ==')) {
+          mockState.failReduceCount--;
           mockState.badResponses++;
           write({ message: { role: 'assistant', content: 'Не JSON, а просто текст.' }, done: false });
           return finish();
@@ -843,6 +859,33 @@ try {
   check('слияние: oversized-сжатие завершено (черновик готов)', !!summaryGr2 && !!imp.getDraft(bookGr2.id));
   check('слияние: 3 сжатия + финальное = 4 вызова reduce', mockState.reduceCalls - gr2CallsBefore === 4, `вызовов: ${mockState.reduceCalls - gr2CallsBefore}`);
   mockState.bigChunkRepeats = null;
+
+  // Сценарий C (WP-E): слияние группы падает дважды (исходный запрос + повтор) —
+  // фолбэк делит группу пополам. Провальные запросы ловит мок-хук до диспетча
+  // маркеров (reduceCalls не растут); успешные reduce-вызовы: сжатия половин (2) +
+  // слияние половин (1) + финальное (1) = 4. Импорт завершается, событие
+  // фолбэка — в diag-журнале.
+  const bookGr3 = library.createBook({ title: 'Импорт — фолбэк слияния', seriesId: null });
+  const gr3Path = path.join(tmpDir, 'book-gr3.txt');
+  fs.writeFileSync(gr3Path, grText, 'utf8');
+  imp.importText(bookGr3.id, gr3Path);
+  mockState.bigChunkRepeats = 17;
+  mockState.failReduceCount = 2;
+  const gr3CallsBefore = mockState.reduceCalls;
+  const summaryGr3 = await imp.analyzeBook(bookGr3.id);
+  check('фолбэк: импорт завершился без сбоя (черновик готов)', !!summaryGr3 && !!imp.getDraft(bookGr3.id));
+  check(
+    'фолбэк: половины + слияние половин + финальное = 4 вызова reduce',
+    mockState.reduceCalls - gr3CallsBefore === 4,
+    `вызовов: ${mockState.reduceCalls - gr3CallsBefore}`
+  );
+  const diagRawGr3 = dbh.prepare('SELECT value FROM meta WHERE key = ?').get(`import.diag.${bookGr3.id}`);
+  check(
+    'фолбэк: событие деления пополам в диагностике',
+    !!diagRawGr3 && /делю пополам/.test(diagRawGr3.value)
+  );
+  mockState.bigChunkRepeats = null;
+  mockState.failReduceCount = 0;
 
   // ==========================================================================
   // 4d. WP-D: контроль полноты (сверка черновика с сырыми результатами)

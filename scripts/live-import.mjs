@@ -189,14 +189,16 @@ async function main() {
     check('шаг 1: текст импортирован', r1.chars > 1000 && r1.chunks >= 1, `${r1.chars} знаков, ${r1.chunks} чанк(ов), ${r1.encoding}`);
     const est = imp.estimateAnalysis(bid);
     report.steps.estimate = est;
-    log(`  оценка анализа: ${est.chunks} чанков, ~${est.estimatedPromptTokens} prompt + ~${est.estimatedCompletionTokens} completion токенов`);
-    check('оценка расхода получена', est.chunks === r1.chunks && est.estimatedPromptTokens > 0, `${est.estimatedPromptTokens} prompt токенов`);
+    // WP-B: оценка строится по единицам анализа (главы), а не по чанкам текста —
+    // сравнение с r1.chunks устарело; сверяем оценку с фактическим числом единиц.
+    const units = imp.buildAnalysisUnits(imp.getImportedText(bid));
+    log(`  оценка анализа: ${est.chunks} единиц анализа (глав), ~${est.estimatedPromptTokens} prompt + ~${est.estimatedCompletionTokens} completion токенов`);
+    check('оценка расхода получена', est.chunks === units.length && est.estimatedPromptTokens > 0, `${est.chunks} единиц / ${units.length} в тексте, ${est.estimatedPromptTokens} prompt токенов`);
     saveReport();
 
     // --- Шаг 2: map-reduce анализ (реальная модель) ---------------------------
     // WP-B: единицы анализа = главы (одна глава = один чанк; главы больше
-    // CHUNK_SIZE дорезаются с суффиксом «(часть N)»).
-    const units = imp.buildAnalysisUnits(imp.getImportedText(bid));
+    // CHUNK_SIZE дорезаются с суффиксом «(часть N)») — считаем в шаге 1.
     log(`[${ts()}] ШАГ 2: анализ текста моделью ${STRATA_MODEL} (единиц анализа: ${units.length}, размеров: ${units.map((u) => u.text.length).join(', ')})…`);
     t = Date.now();
     let draftSummaryData = null;

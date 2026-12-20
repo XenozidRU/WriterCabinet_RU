@@ -780,13 +780,60 @@ function draftSummary(draft) {
 }
 
 /**
+ * Слияние группы результатов анализа в один черновик с отказоустойчивостью (WP-E):
+ * если модель дважды не вернула разборчивый JSON на группу, группа делится
+ * пополам и половины сливаются рекурсивно, затем половины объединяются одним
+ * вызовом. Последний рубеж — оставить первый результат группы: импорт не должен
+ * умирать из-за одного неразобранного ответа. События фолбэка — в diag-журнал.
+ * @param {string} bid идентификатор книги
+ * @param {{ signal: AbortSignal }} ctrl контроль отмены
+ * @param {object} streamOpts параметры вызова модели
+ * @param {function} logIt журнал вызовов
+ * @param {object[]} group результаты группы (≥ 1)
+ * @param {function} [onBad] колбэк с сырым ответом при неразобранном JSON
+ * @param {number} [depth] глубина деления пополам (защита от рекурсии)
+ * @returns {Promise<object>} нормализованный черновик
+ */
+async function mergeGroupWithFallback(bid, ctrl, streamOpts, logIt, group, onBad, depth = 0) {
+  const mergeCall = async (items) => {
+    const task = promptsRepo.render('import_concept_reduce', { результаты: JSON.stringify(items) });
+    return chatJsonOnce(
+      { ...streamOpts, maxTokens: REDUCE_MAX_TOKENS },
+      task,
+      RETRY_HINT_ANALYSIS,
+      logIt,
+      onBad
+    );
+  };
+  const raw = await mergeCall(group);
+  if (raw) return normalizeAnalysis(raw);
+  if (group.length > 1 && depth < 3) {
+    logDiag(bid, 'reduce-fallback', `группа из ${group.length} результатов не слилась — делю пополам (уровень ${depth + 1})`);
+    const mid = Math.ceil(group.length / 2);
+    const left = await mergeGroupWithFallback(bid, ctrl, streamOpts, logIt, group.slice(0, mid), onBad, depth + 1);
+    if (ctrl.signal.aborted) throw abortError();
+    const right = await mergeGroupWithFallback(bid, ctrl, streamOpts, logIt, group.slice(mid), onBad, depth + 1);
+    if (ctrl.signal.aborted) throw abortError();
+    const raw2 = await mergeCall([left, right]);
+    if (raw2) return normalizeAnalysis(raw2);
+    logDiag(bid, 'reduce-fallback', 'слияние половин не разобралось — оставляю левую половину');
+    return left;
+  }
+  logDiag(bid, 'reduce-fallback', `группа из ${group.length} результатов — последний рубеж: оставляю первый результат`);
+  return normalizeAnalysis(group[0]);
+}
+
+/**
  * Сводка результатов чанков (WP-C): результаты пакуются в группы ≤ REDUCE_MAX_JSON,
  * каждая группа из ≥ 2 результатов сливается одним вызовом; группы из одного
  * результата проходят без вызова. Если все группы одиночные (результаты попарно
  * не помещаются в лимит), каждый результат сжимается отдельным вызовом — иначе
  * прогресса не будет. Повтор — пока не останется один итог, затем финальное
- * слияние. Вход каждого вызова под контролем; вызовов меньше, чем при делении
- * пополам. MAX_LEVELS — страховка от патологического зацикливания.
+ * слияние. Все слияния идут через mergeGroupWithFallback: при повторяющемся
+ * неразобранном ответе группа делится пополам, в крайнем случае сохраняется
+ * первый результат — импорт не падает из-за одного сбойного ответа (WP-E).
+ * Вход каждого вызова под контролем; вызовов меньше, чем при делении пополам.
+ * MAX_LEVELS — страховка от патологического зацикливания.
  */
 async function reduceResults(bid, ctrl, streamOpts, logIt, results, onBad) {
   let current = results;
@@ -801,12 +848,10 @@ async function reduceResults(bid, ctrl, streamOpts, logIt, results, onBad) {
     const mergeable = groups.some((g) => g.length > 1);
     if (!mergeable) {
       // Все группы одиночные: сжимаем каждый результат отдельным вызовом слияния.
+      // При повторяющемся неразобранном ответе фолбэк оставляет результат как есть.
       for (const item of current) {
         if (ctrl.signal.aborted) throw abortError();
-        const task = promptsRepo.render('import_concept_reduce', { результаты: JSON.stringify([item]) });
-        const raw = await chatJsonOnce({ ...streamOpts, maxTokens: REDUCE_MAX_TOKENS }, task, RETRY_HINT_ANALYSIS, logIt, onBad);
-        if (!raw) throw new Error('Модель не вернула сводку — попробуй ещё раз');
-        merged.push(normalizeAnalysis(raw));
+        merged.push(await mergeGroupWithFallback(bid, ctrl, streamOpts, logIt, [item], onBad));
         sendToWindow('import:progress', {
           bookId: bid,
           step: 2,
@@ -824,10 +869,7 @@ async function reduceResults(bid, ctrl, streamOpts, logIt, results, onBad) {
         merged.push(group[0]); // одиночный результат — вызов не нужен
         continue;
       }
-      const task = promptsRepo.render('import_concept_reduce', { результаты: JSON.stringify(group) });
-      const raw = await chatJsonOnce({ ...streamOpts, maxTokens: REDUCE_MAX_TOKENS }, task, RETRY_HINT_ANALYSIS, logIt, onBad);
-      if (!raw) throw new Error('Модель не вернула сводку — попробуй ещё раз');
-      merged.push(normalizeAnalysis(raw));
+      merged.push(await mergeGroupWithFallback(bid, ctrl, streamOpts, logIt, group, onBad));
       sendToWindow('import:progress', {
         bookId: bid,
         step: 2,
@@ -840,10 +882,7 @@ async function reduceResults(bid, ctrl, streamOpts, logIt, results, onBad) {
   }
   if (ctrl.signal.aborted) throw abortError();
   sendToWindow('import:progress', { bookId: bid, step: 2, phase: 'reduce', current: 1, total: 1 });
-  const task = promptsRepo.render('import_concept_reduce', { результаты: JSON.stringify(current) });
-  const raw = await chatJsonOnce({ ...streamOpts, maxTokens: REDUCE_MAX_TOKENS }, task, RETRY_HINT_ANALYSIS, logIt, onBad);
-  if (!raw) throw new Error('Модель не вернула сводку по книге — попробуй ещё раз');
-  return normalizeAnalysis(raw);
+  return mergeGroupWithFallback(bid, ctrl, streamOpts, logIt, current, onBad);
 }
 
 /**
@@ -980,7 +1019,7 @@ async function runStep2(bid, ctrl, units, opts = {}) {
     // дополняет черновик финальным слиянием; отчёт — в событии и meta.
     let report = null;
     if (completenessEnabled(opts, text.length)) {
-      const { batches, supplements } = await runCompleteness(
+      const check = await runCompleteness(
         bid,
         ctrl,
         streamOpts,
@@ -989,6 +1028,7 @@ async function runStep2(bid, ctrl, units, opts = {}) {
         results,
         (r) => logDiag(bid, 'check', r)
       );
+      let supplements = check.supplements;
       if (supplements.length) {
         const task = promptsRepo.render('import_concept_reduce', {
           результаты: JSON.stringify([draft, ...supplements])
@@ -1000,10 +1040,16 @@ async function runStep2(bid, ctrl, units, opts = {}) {
           logIt,
           (r) => logDiag(bid, 'reduce', r)
         );
-        if (!raw) throw new Error('Модель не вернула дополненный черновик — попробуй ещё раз');
-        draft = normalizeAnalysis(raw);
+        if (raw) {
+          draft = normalizeAnalysis(raw);
+        } else {
+          // WP-E: слияние дополнений не разобралось — черновик остаётся без
+          // дополнений, импорт не падает; событие — в диагностике, отчёт — без них.
+          logDiag(bid, 'reduce-fallback', 'слияние дополнений не разобралось — черновик оставлен без дополнений');
+          supplements = [];
+        }
       }
-      report = completenessReport(batches, supplements);
+      report = completenessReport(check.batches, supplements);
       metaSet(completenessKey(bid), JSON.stringify({ at: new Date().toISOString(), ...report }));
     }
 
