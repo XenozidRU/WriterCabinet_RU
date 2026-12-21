@@ -1200,11 +1200,89 @@ function getDraft(bookId) {
   }
 }
 
+// --- Применение черновика: сопоставление и обновление сущностей (замечание
+// заказчика 21.12.2026 — HANDOFF §11 «Планы на будущее») ----------------------
+
+/**
+ * Нормализация имени для сопоставления существующих сущностей: регистр, Ё→Е,
+ * лишние пробелы. Точное совпадение после нормализации — Known limitation:
+ * переименованный элемент не сопоставится (из черновика создастся новый).
+ */
+function normName(s) {
+  return String(s || '')
+    .replace(/ё/g, 'е')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+/** Содержит ли haystack значение needle (без учёта регистра и пробелов). */
+function textIncludes(haystack, needle) {
+  const h = String(haystack || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const n = String(needle || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  return !!n && h.includes(n);
+}
+
+// Лимиты текстовых полей репозиториев (держать в синхроне с world.js /
+// characters.js / structure.js — MAX_TEXT/MAX_NAME). Нужны, чтобы дописанный
+// текст не падал с исключением cleanText при применении черновика.
+const MERGE_LIMITS = { elementBody: 20000, charBio: 20000, charRole: 200, plotlineDesc: 5000 };
+
+/**
+ * Слияние текстового поля при применении черновика (замечание заказчика
+ * 21.12.2026). Режим 'replace' — перезапись непустым значением черновика;
+ * режим 'fill' (дефолт) — щадящий: пустое поле заполняется; если значение
+ * черновика уже содержится в существующем — не дописываем; если черновик
+ * суперсет существующего — заменяем (ничего не теряется); иначе дописываем
+ * (прецедент WP10: биографии ДОПОЛНЯЮЮТСЯ, а не перезаписываются).
+ * Пустое значение черновика НЕ стирает данные ни в каком режиме. Если слитый
+ * текст не влезает в лимит поля — поле не меняется (overflow=true).
+ * @returns {{ value: string, changed: boolean, overflow?: boolean }}
+ */
+function mergeTextField(existing, draftValue, mode, maxLen = 0) {
+  const ex = String(existing || '').trim();
+  const dr = String(draftValue || '').trim();
+  if (!dr) return { value: ex, changed: false };
+  if (mode === 'replace') {
+    if (maxLen && dr.length > maxLen) return { value: ex, changed: false, overflow: true };
+    return ex === dr ? { value: ex, changed: false } : { value: dr, changed: true };
+  }
+  if (!ex) return { value: dr, changed: true };
+  if (textIncludes(ex, dr)) return { value: ex, changed: false };
+  if (textIncludes(dr, ex)) return { value: dr, changed: true };
+  const merged = `${ex}\n\n${dr}`;
+  if (maxLen && merged.length > maxLen) return { value: ex, changed: false, overflow: true };
+  return { value: merged, changed: true };
+}
+
+/**
+ * Слияние короткого поля (роль персонажа, поле концепции): дописывание
+ * неуместно. 'replace' — перезапись непустым значением черновика; 'fill' —
+ * только заполнение пустого. Пустое значение черновика ничего не меняет.
+ */
+function mergeShortField(existing, draftValue, mode, maxLen = 0) {
+  const ex = String(existing || '').trim();
+  const dr = String(draftValue || '').trim();
+  if (!dr) return { value: ex, changed: false };
+  if (maxLen && dr.length > maxLen) return { value: ex, changed: false, overflow: true };
+  if (mode === 'replace' || !ex) {
+    return ex === dr ? { value: ex, changed: false } : { value: dr, changed: true };
+  }
+  return { value: ex, changed: false };
+}
+
 /**
  * Применение черновика в базу знаний книги — ТОЛЬКО после подтверждения
- * автора (чекбоксы групп). Дубли пропускаются (имя/название без учёта регистра).
+ * автора (чекбоксы групп). Сущности, уже имеющиеся в книге (категории, элементы
+ * мира, персонажи, сюжетные линии — сопоставляются по нормализованному имени:
+ * регистр, Ё/Е, пробелы), ОБНОВЛЯЮТСЯ, а не пропускаются (замечание заказчика
+ * 21.12.2026): режим 'fill' (дефолт) — заполняет пустые поля и дописывает новый
+ * текст (авторские данные не стираются); режим 'replace' — перезаписывает
+ * непустыми значениями черновика. Элементы мира ищутся по всей книге (не только
+ * внутри категории): найденный обновляется на месте, дубли не создаются.
  * @param {number} bookId
- * @param {{ concept?: boolean, world?: boolean, characters?: boolean, plotlines?: boolean }} selection
+ * @param {{ concept?: boolean, world?: boolean, characters?: boolean, plotlines?: boolean,
+ *           updateMode?: 'fill' | 'replace' }} selection
  */
 function applyDraft(bookId, selection = {}) {
   requireReady();
@@ -1217,84 +1295,143 @@ function applyDraft(bookId, selection = {}) {
     characters: selection.characters !== false,
     plotlines: selection.plotlines !== false
   };
-  const result = { concept: 0, categories: 0, elements: 0, characters: 0, plotlines: 0, skipped: [] };
+  const mode = selection.updateMode === 'replace' ? 'replace' : 'fill';
+  const result = {
+    concept: 0,
+    categories: 0,
+    elements: 0,
+    characters: 0,
+    plotlines: 0,
+    updated: { concept: 0, elements: 0, characters: 0, plotlines: 0 },
+    skipped: []
+  };
 
   if (sel.concept && draft.concept) {
+    const current = world.getConcept(bid).fields || {};
     const filled = {};
     for (const f of CONCEPT_FIELDS) {
       const v = String(draft.concept[f] || '').trim();
-      if (v) filled[f] = v;
+      if (!v) continue;
+      const cur = String(current[f] || '').trim();
+      if (!cur) {
+        // Пустое поле — заполняем (счётчик созданных).
+        filled[f] = v;
+        result.concept++;
+      } else if (mode === 'replace' && cur !== v) {
+        // 'replace' — перезаписываем существующее (короткие поля — дописывание неуместно).
+        filled[f] = v;
+        result.updated.concept++;
+      }
+      // 'fill' + непустое поле — не трогаем (авторские данные не стираются).
     }
-    if (Object.keys(filled).length) {
-      world.saveConcept(bid, filled);
-      result.concept = Object.keys(filled).length;
-    }
+    if (Object.keys(filled).length) world.saveConcept(bid, filled);
   }
 
   if (sel.world) {
-    const existingCats = new Map(world.listCategories(bid).map((c) => [c.name.trim().toLowerCase(), c]));
+    const existingCats = new Map(world.listCategories(bid).map((c) => [normName(c.name), c]));
+    // Элементы сопоставляются по всей книге по заголовку (21.12.2026): найденный
+    // обновляется на месте (в своей категории), дубли в другой категории не плодим.
+    const elMap = new Map();
+    for (const e of world.listElements(bid)) {
+      const k = normName(e.title);
+      if (k && !elMap.has(k)) elMap.set(k, e);
+    }
     for (const cat of Array.isArray(draft.categories) ? draft.categories : []) {
-      const catName = String(cat && cat.name || '').trim();
+      const catName = String((cat && cat.name) || '').trim();
       if (!catName) continue;
-      let catRow = existingCats.get(catName.toLowerCase());
+      let catRow = existingCats.get(normName(catName));
       if (!catRow) {
         catRow = world.createCategory(bid, catName);
-        existingCats.set(catName.toLowerCase(), catRow);
+        existingCats.set(normName(catName), catRow);
         result.categories++;
       }
-      const existingEls = new Set(
-        world.listElements(bid, catRow.id).map((e) => String(e.title || '').trim().toLowerCase())
-      );
       for (const el of Array.isArray(cat.elements) ? cat.elements : []) {
         const title = String((el && el.title) || '').trim();
         const body = String((el && el.body) || '').trim();
         if (!title && !body) continue;
-        if (title && existingEls.has(title.toLowerCase())) {
-          result.skipped.push(`элемент мира «${clip(title, 40)}» уже есть`);
+        const key = normName(title);
+        const found = key ? elMap.get(key) : null;
+        if (found) {
+          const m = mergeTextField(found.body, body, mode, MERGE_LIMITS.elementBody);
+          if (m.overflow) {
+            result.skipped.push(`элемент мира «${clip(title, 40)}» — описание не обновлено (превышен лимит ${MERGE_LIMITS.elementBody} знаков)`);
+          } else if (m.changed) {
+            world.updateElement(found.id, { body: m.value });
+            found.body = m.value;
+            result.updated.elements++;
+          }
           continue;
         }
         const created = world.createElement(bid, catRow.id);
         world.updateElement(created.id, { title: title || 'Элемент', body });
-        existingEls.add(title.toLowerCase());
+        if (key) elMap.set(key, { ...created, title: title || 'Элемент' });
         result.elements++;
       }
     }
   }
 
   if (sel.characters) {
-    const existingChars = new Set(
-      charactersRepo.listCharacters(bid).map((c) => String(c.name || '').trim().toLowerCase())
-    );
+    const chMap = new Map(charactersRepo.listCharacters(bid).map((c) => [normName(c.name), c]));
     for (const ch of Array.isArray(draft.characters) ? draft.characters : []) {
       const name = String((ch && ch.name) || '').trim();
       if (!name) continue;
-      if (existingChars.has(name.toLowerCase())) {
-        result.skipped.push(`персонаж «${clip(name, 40)}» уже есть`);
+      const key = normName(name);
+      const draftRole = String((ch && ch.role) || '').trim();
+      const draftBio = String((ch && ch.bio) || '').trim();
+      const found = chMap.get(key);
+      if (found) {
+        const mr = mergeShortField(found.role, draftRole, mode, MERGE_LIMITS.charRole);
+        const mb = mergeTextField(found.bio, draftBio, mode, MERGE_LIMITS.charBio);
+        if (mr.overflow) {
+          result.skipped.push(`персонаж «${clip(name, 40)}» — роль не обновлена (превышен лимит ${MERGE_LIMITS.charRole} знаков)`);
+        }
+        if (mb.overflow) {
+          result.skipped.push(`персонаж «${clip(name, 40)}» — биография не обновлена (превышен лимит ${MERGE_LIMITS.charBio} знаков)`);
+        }
+        if (mr.changed || mb.changed) {
+          const data = {};
+          if (mr.changed) data.role = mr.value;
+          if (mb.changed) data.bio = mb.value;
+          charactersRepo.updateCharacter(found.id, data);
+          if (mr.changed) found.role = mr.value;
+          if (mb.changed) found.bio = mb.value;
+          result.updated.characters++;
+        }
         continue;
       }
       const created = charactersRepo.createCharacter(bid, name);
-      charactersRepo.updateCharacter(created.id, {
-        role: String((ch && ch.role) || '').trim(),
-        bio: String((ch && ch.bio) || '').trim()
-      });
-      existingChars.add(name.toLowerCase());
+      charactersRepo.updateCharacter(created.id, { role: draftRole, bio: draftBio });
+      chMap.set(key, { ...created, role: draftRole, bio: draftBio });
       result.characters++;
     }
   }
 
   if (sel.plotlines) {
-    const existingPl = new Set(
-      dbh.prepare('SELECT name FROM plotline WHERE book_id = ?').all(bid).map((p) => String(p.name || '').trim().toLowerCase())
+    const plMap = new Map(
+      dbh
+        .prepare('SELECT id, name, description FROM plotline WHERE book_id = ?')
+        .all(bid)
+        .map((p) => [normName(p.name), p])
     );
     for (const pl of Array.isArray(draft.plotlines) ? draft.plotlines : []) {
       const name = String((pl && pl.name) || '').trim();
       if (!name) continue;
-      if (existingPl.has(name.toLowerCase())) {
-        result.skipped.push(`сюжетная линия «${clip(name, 40)}» уже есть`);
+      const key = normName(name);
+      const desc = String((pl && pl.description) || '').trim();
+      const found = plMap.get(key);
+      if (found) {
+        const m = mergeTextField(found.description, desc, mode, MERGE_LIMITS.plotlineDesc);
+        if (m.overflow) {
+          result.skipped.push(`сюжетная линия «${clip(name, 40)}» — описание не обновлено (превышен лимит ${MERGE_LIMITS.plotlineDesc} знаков)`);
+        } else if (m.changed) {
+          structure.updatePlotline(found.id, found.name, m.value);
+          found.description = m.value;
+          result.updated.plotlines++;
+        }
         continue;
       }
-      structure.createPlotline(bid, name, String((pl && pl.description) || '').trim());
-      existingPl.add(name.toLowerCase());
+      const created = structure.createPlotline(bid, name, desc);
+      plMap.set(key, created);
       result.plotlines++;
     }
   }

@@ -13,7 +13,9 @@
 // подтверждения, статусы import_job, регулярки заголовков и разбиение на главы,
 // счётчики слов сцен, замена структуры с бэкапом в meta (сюжетные линии
 // при замене СОХРАНЯЮТСЯ — фикс п.24), разбивка на сцены
-// (распределение текста по границам startText), повтор шагов, отмена.
+// (распределение текста по границам startText), повтор шагов, отмена,
+// обновление существующих сущностей при применении черновика (21.12.2026:
+// режимы fill/replace, нормализация имён, дубли не создаются, лимиты слияния).
 //
 // Запуск: npm run smoke-import
 // ============================================================================
@@ -1116,9 +1118,23 @@ try {
   const stA3 = imp.getState(bookA.id);
   check('применение: draftAppliedAt установлен', !!stA3.draftAppliedAt && stA3.hasDraft === true);
 
-  // Повторное применение — дубли пропускаются.
+  // Повторное применение (режим fill по умолчанию): дубли не создаются, данные
+  // не меняются (весь текст черновика уже содержится — дописывать нечего).
   const applied2 = imp.applyDraft(bookA.id, { concept: true, world: true, characters: true, plotlines: true });
-  check('применение: повтор пропускает дубли', applied2.characters === 0 && applied2.plotlines === 0 && applied2.skipped.length >= 3, JSON.stringify(applied2));
+  check(
+    'применение: повтор не создаёт дубли и ничего не меняет (идемпотентность)',
+    applied2.concept === 0 &&
+      applied2.categories === 0 &&
+      applied2.elements === 0 &&
+      applied2.characters === 0 &&
+      applied2.plotlines === 0 &&
+      applied2.updated.concept === 0 &&
+      applied2.updated.elements === 0 &&
+      applied2.updated.characters === 0 &&
+      applied2.updated.plotlines === 0 &&
+      applied2.skipped.length === 0,
+    JSON.stringify(applied2)
+  );
 
   let noDraftErr = '';
   try {
@@ -1127,6 +1143,245 @@ try {
     noDraftErr = e.message;
   }
   check('применение: без черновика — ошибка', /Черновик анализа отсутствует/.test(noDraftErr), noDraftErr);
+
+  // ==========================================================================
+  // 6b. Обновление существующих сущностей при применении черновика
+  // (замечание заказчика 21.12.2026, HANDOFF §11 «Планы на будущее»).
+  // Черновик инъектируется прямо в meta — applyDraft читает его оттуда.
+  // ==========================================================================
+  log('обновление существующих элементов');
+
+  /** Книжная фикстура: данные пересекаются с черновиком (регистр/Ё/пробелы,
+   * элемент в другой категории, пустые поля, авторские тексты). */
+  function setupBookUp(title) {
+    const bk = library.createBook({ title, seriesId: null });
+    world.saveConcept(bk.id, { genre: 'научная фантастика' });
+    const catPlace = world.createCategory(bk.id, 'Место');
+    const el1 = world.createElement(bk.id, catPlace.id);
+    world.updateElement(el1.id, { title: 'Древний лес', body: 'Лес на границе королевства' });
+    const catNature = world.createCategory(bk.id, 'Природа');
+    const elRiver = world.createElement(bk.id, catNature.id);
+    world.updateElement(elRiver.id, { title: 'Река Тихая', body: 'Быстрая река' });
+    const chAlice = characters.createCharacter(bk.id, 'Алиса');
+    characters.updateCharacter(chAlice.id, { role: 'героиня', bio: 'Юная героиня из захолустного городка' });
+    characters.createCharacter(bk.id, 'ПЁТР'); // роль/био пустые — Ё в имени
+    const chBoris = characters.createCharacter(bk.id, 'Борис');
+    characters.updateCharacter(chBoris.id, { bio: 'Авторская биография Бориса' });
+    const plHero = structure.createPlotline(bk.id, 'Путь героя', 'Линия взросления Алисы');
+    const draft = {
+      concept: {
+        genre: 'фэнтези',
+        audience: '',
+        logline: 'Логлайн черновика',
+        theme: '',
+        mood: '',
+        setting: '',
+        protagonist: '',
+        conflict: ''
+      },
+      categories: [
+        {
+          name: 'Место',
+          elements: [
+            { title: 'Древний лес', body: 'Лес на границе королевства' }, // уже содержится — без изменений
+            { title: 'Река Тихая', body: 'Река, отделяющая королевства' } // есть в другой категории — обновление на месте
+          ]
+        },
+        {
+          name: 'Природа',
+          elements: [{ title: 'Замок Гвоздь', body: 'Цитадель на скале' }] // новый — в существующую категорию
+        }
+      ],
+      characters: [
+        { name: 'Алиса', role: 'протагонист', bio: 'Она отправляется в путь' },
+        { name: '  пЁтр  ', role: 'спутник', bio: 'Странствующий лекарь и мудрец' }, // нормализация имени
+        { name: 'Виктор', role: 'враг', bio: 'Антагонист' }, // новый персонаж
+        { name: 'Борис', role: 'спутник', bio: '' } // пустое значение черновика не должно стирать авторское
+      ],
+      plotlines: [
+        { name: 'Путь героя', description: 'Линия взросления Алисы. Испытание героя.' }, // суперсет — замена
+        { name: 'Любовная линия', description: 'Вторая линия черновика' } // новая
+      ]
+    };
+    dbh
+      .prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+      .run(`import.draft.${bk.id}`, JSON.stringify(draft));
+    return { bk, el1, elRiver, catNature, chAlice, chBoris, plHero };
+  }
+
+  // --- Режим fill (дефолт): заполнить пустое, дописать новое, ничего не стереть ---
+  const up = setupBookUp('Импорт — обновление сущностей');
+  const appliedUp = imp.applyDraft(up.bk.id, { concept: true, world: true, characters: true, plotlines: true });
+  check(
+    'обновление fill: концепция — 1 поле заполнено, 0 перезаписано',
+    appliedUp.concept === 1 && appliedUp.updated.concept === 0,
+    JSON.stringify(appliedUp)
+  );
+  check(
+    'обновление fill: 0 категорий, 1 элемент создан',
+    appliedUp.categories === 0 && appliedUp.elements === 1,
+    JSON.stringify(appliedUp)
+  );
+  check(
+    'обновление fill: 1 персонаж создан, 3 обновлено',
+    appliedUp.characters === 1 && appliedUp.updated.characters === 3,
+    JSON.stringify(appliedUp)
+  );
+  check(
+    'обновление fill: 1 линия создана, 1 обновлена',
+    appliedUp.plotlines === 1 && appliedUp.updated.plotlines === 1,
+    JSON.stringify(appliedUp)
+  );
+  check('обновление fill: без пропусков', appliedUp.skipped.length === 0, JSON.stringify(appliedUp.skipped));
+
+  const conceptUp = world.getConcept(up.bk.id);
+  check(
+    'обновление fill: жанр концепции НЕ перезаписан, логлайн заполнен',
+    conceptUp.fields.genre === 'научная фантастика' && conceptUp.fields.logline === 'Логлайн черновика',
+    JSON.stringify(conceptUp.fields)
+  );
+  const riverUp = world.listElements(up.bk.id).find((e) => e.title === 'Река Тихая');
+  check(
+    'обновление fill: элемент из другой категории обновлён на месте (дописан), категория не тронута',
+    riverUp &&
+      riverUp.body === 'Быстрая река\n\nРека, отделяющая королевства' &&
+      riverUp.category_id === up.catNature.id,
+    riverUp && JSON.stringify({ body: riverUp.body, cat: riverUp.category_id })
+  );
+  const el1Up = world.listElements(up.bk.id).find((e) => e.title === 'Древний лес');
+  check('обновление fill: идентичный текст не дописан', el1Up && el1Up.body === 'Лес на границе королевства', el1Up && el1Up.body);
+  const castleUp = world.listElements(up.bk.id, up.catNature.id).find((e) => e.title === 'Замок Гвоздь');
+  check('обновление fill: новый элемент создан в существующей категории', !!castleUp && castleUp.body === 'Цитадель на скале');
+  const aliceUp = characters.getCharacter(up.chAlice.id);
+  check(
+    'обновление fill: Алиса — роль не перезаписана, биография дописана',
+    aliceUp.role === 'героиня' && aliceUp.bio === 'Юная героиня из захолустного городка\n\nОна отправляется в путь',
+    JSON.stringify({ role: aliceUp.role, bio: aliceUp.bio })
+  );
+  const petrUp = characters.listCharacters(up.bk.id).find((c) => c.name === 'ПЁТР');
+  check(
+    'обновление fill: ПЁТР сопоставлен с «пЁтр» (нормализация), роль и био заполнены',
+    petrUp && petrUp.role === 'спутник' && petrUp.bio === 'Странствующий лекарь и мудрец',
+    petrUp && JSON.stringify({ role: petrUp.role, bio: petrUp.bio })
+  );
+  const borisUp = characters.listCharacters(up.bk.id).find((c) => c.name === 'Борис');
+  check(
+    'обновление fill: Борис — роль заполнена, авторская биография не стёрта пустым значением черновика',
+    borisUp && borisUp.role === 'спутник' && borisUp.bio === 'Авторская биография Бориса',
+    borisUp && JSON.stringify({ role: borisUp.role, bio: borisUp.bio })
+  );
+  const viktorUp = characters.listCharacters(up.bk.id).find((c) => c.name === 'Виктор');
+  check('обновление fill: новый персонаж создан', !!viktorUp && viktorUp.role === 'враг');
+  const plHeroUp = dbh.prepare('SELECT description FROM plotline WHERE id = ?').get(up.plHero.id);
+  check(
+    'обновление fill: линия-суперсет заменена черновиком (ничего не потеряно)',
+    plHeroUp.description === 'Линия взросления Алисы. Испытание героя.',
+    plHeroUp.description
+  );
+  check(
+    'обновление fill: дубли не созданы (4 персонажа, 2 линии, 3 элемента)',
+    characters.listCharacters(up.bk.id).length === 4 &&
+      dbh.prepare('SELECT COUNT(*) AS n FROM plotline WHERE book_id = ?').get(up.bk.id).n === 2 &&
+      world.listElements(up.bk.id).length === 3
+  );
+
+  // Идемпотентность: повторный fill ничего не меняет.
+  const upRepeat = imp.applyDraft(up.bk.id, { concept: true, world: true, characters: true, plotlines: true });
+  check(
+    'обновление fill: повтор — идемпотентен (ничего не создано/изменено, без пропусков)',
+    upRepeat.concept === 0 &&
+      upRepeat.elements === 0 &&
+      upRepeat.characters === 0 &&
+      upRepeat.plotlines === 0 &&
+      upRepeat.updated.concept === 0 &&
+      upRepeat.updated.elements === 0 &&
+      upRepeat.updated.characters === 0 &&
+      upRepeat.updated.plotlines === 0 &&
+      upRepeat.skipped.length === 0,
+    JSON.stringify(upRepeat)
+  );
+  const aliceUp2 = characters.getCharacter(up.chAlice.id);
+  check(
+    'обновление fill: повтор — биография не дописана дважды',
+    aliceUp2.bio === 'Юная героиня из захолустного городка\n\nОна отправляется в путь',
+    aliceUp2.bio
+  );
+
+  // --- Режим replace: перезапись непустыми значениями черновика ---------------
+  const up2 = setupBookUp('Импорт — обновление сущностей (replace)');
+  const appliedUp2 = imp.applyDraft(up2.bk.id, {
+    concept: true,
+    world: true,
+    characters: true,
+    plotlines: true,
+    updateMode: 'replace'
+  });
+  check(
+    'обновление replace: концепция — 1 поле заполнено + 1 перезаписано',
+    appliedUp2.concept === 1 && appliedUp2.updated.concept === 1,
+    JSON.stringify(appliedUp2)
+  );
+  check(
+    'обновление replace: 1 элемент обновлён (перезаписан), 1 создан',
+    appliedUp2.elements === 1 && appliedUp2.updated.elements === 1,
+    JSON.stringify(appliedUp2)
+  );
+  check(
+    'обновление replace: 3 персонажа обновлено, 1 создан',
+    appliedUp2.characters === 1 && appliedUp2.updated.characters === 3,
+    JSON.stringify(appliedUp2)
+  );
+  check(
+    'обновление replace: 1 линия создана, 1 обновлена',
+    appliedUp2.plotlines === 1 && appliedUp2.updated.plotlines === 1,
+    JSON.stringify(appliedUp2)
+  );
+  const conceptUp2 = world.getConcept(up2.bk.id);
+  check('обновление replace: жанр концепции перезаписан', conceptUp2.fields.genre === 'фэнтези', conceptUp2.fields.genre);
+  const aliceUpR = characters.getCharacter(up2.chAlice.id);
+  check(
+    'обновление replace: Алиса — роль и биография перезаписаны (не дописаны)',
+    aliceUpR.role === 'протагонист' && aliceUpR.bio === 'Она отправляется в путь',
+    JSON.stringify({ role: aliceUpR.role, bio: aliceUpR.bio })
+  );
+  const riverUpR = world.listElements(up2.bk.id).find((e) => e.title === 'Река Тихая');
+  check(
+    'обновление replace: описание элемента перезаписано',
+    riverUpR && riverUpR.body === 'Река, отделяющая королевства',
+    riverUpR && riverUpR.body
+  );
+  const borisUpR = characters.listCharacters(up2.bk.id).find((c) => c.name === 'Борис');
+  check(
+    'обновление replace: пустое значение черновика не стирает — биография Бориса сохранена',
+    borisUpR && borisUpR.bio === 'Авторская биография Бориса' && borisUpR.role === 'спутник',
+    borisUpR && JSON.stringify({ role: borisUpR.role, bio: borisUpR.bio })
+  );
+
+  // --- Лимиты слияния: не влезший текст не дописывается, пометка в skipped ----
+  const up3 = library.createBook({ title: 'Импорт — лимит слияния', seriesId: null });
+  const chLong = characters.createCharacter(up3.id, 'Длинный');
+  characters.updateCharacter(chLong.id, { bio: 'а'.repeat(19995) });
+  dbh
+    .prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+    .run(
+      `import.draft.${up3.id}`,
+      JSON.stringify({
+        concept: {},
+        categories: [],
+        plotlines: [],
+        characters: [{ name: 'Длинный', role: '', bio: 'добавка' }]
+      })
+    );
+  const appliedUp3 = imp.applyDraft(up3.id, { concept: true, world: true, characters: true, plotlines: true });
+  const longBio = characters.getCharacter(chLong.id).bio;
+  check(
+    'обновление fill: текст сверх лимита не дописан, пометка в skipped',
+    appliedUp3.updated.characters === 0 &&
+      appliedUp3.skipped.length === 1 &&
+      /превышен лимит 20000/.test(appliedUp3.skipped[0]) &&
+      longBio === 'а'.repeat(19995),
+    JSON.stringify({ skipped: appliedUp3.skipped, len: longBio.length })
+  );
 
   // ==========================================================================
   // 7. Шаг 3: разбиение на главы, предпросмотр, замена с бэкапом

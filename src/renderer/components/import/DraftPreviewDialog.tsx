@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import Dialog from '../Dialog';
-import type { ImportDraft, ImportDraftSelection } from '../../api';
+import type { ImportDraft, ImportDraftSelection, ImportDraftUpdateMode } from '../../api';
 
 // Диалог «Предпросмотр черновика» (WP11, решение О7): результат ИИ-анализа
 // книги показан по группам; в базу знаний записывается только отмеченное —
@@ -39,6 +39,9 @@ export default function DraftPreviewDialog({ draft, applying, onApply, onClose }
     characters: (draft.characters?.length ?? 0) > 0,
     plotlines: (draft.plotlines?.length ?? 0) > 0
   });
+  // Режим обновления существующих элементов (замечание заказчика 21.12.2026):
+  // сопоставленные по имени сущности книги обновляются, а не пропускаются.
+  const [updateMode, setUpdateMode] = useState<ImportDraftUpdateMode>('fill');
 
   const toggle = (key: keyof ImportDraftSelection) =>
     setSel((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -51,6 +54,41 @@ export default function DraftPreviewDialog({ draft, applying, onApply, onClose }
         Модель разобрала книгу и составила черновик базы знаний. Отметьте галочками, что записать
         в книгу, — остальное можно запустить анализ заново или добавить вручную.
       </p>
+
+      {/* Существующие элементы: обновлять, а не пропускать (замечание 21.12.2026) */}
+      <section className="sync__group">
+        <h3 className="sync__group-title">Если элемент уже есть в книге</h3>
+        <p className="panel-hint">
+          Персонажи, элементы мира и сюжетные линии сопоставляются с существующими по названию —
+          дубли не создаются. Как обновлять найденные:
+        </p>
+        <label className="sync__item">
+          <input
+            type="radio"
+            name="draftUpdateMode"
+            checked={updateMode === 'fill'}
+            onChange={() => setUpdateMode('fill')}
+            disabled={applying}
+          />
+          <span>
+            <b>Дополнить</b> — заполнить пустые поля и дописать новый текст (авторские данные не
+            стираются)
+          </span>
+        </label>
+        <label className="sync__item">
+          <input
+            type="radio"
+            name="draftUpdateMode"
+            checked={updateMode === 'replace'}
+            onChange={() => setUpdateMode('replace')}
+            disabled={applying}
+          />
+          <span>
+            <b>Заменить</b> — перезаписать поля значениями черновика (пустые значения черновика
+            ничего не стирают)
+          </span>
+        </label>
+      </section>
 
       {/* Концепция */}
       <section className="sync__group">
@@ -171,7 +209,7 @@ export default function DraftPreviewDialog({ draft, applying, onApply, onClose }
         <button
           type="button"
           className="btn btn--accent"
-          onClick={() => onApply(sel)}
+          onClick={() => onApply({ ...sel, updateMode })}
           disabled={applying || !anySelected}
         >
           {applying ? 'Записываю…' : 'Записать в книгу'}

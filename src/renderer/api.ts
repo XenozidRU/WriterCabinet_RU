@@ -1849,12 +1849,18 @@ export interface ImportDraft {
   appliedAt?: string | null;
 }
 
+/** Режим обновления существующих элементов при применении черновика (21.12.2026):
+ * 'fill' — заполнить пустые поля и дописать новый текст (дефолт, авторские данные
+ * не стираются); 'replace' — перезаписать непустыми значениями черновика. */
+export type ImportDraftUpdateMode = 'fill' | 'replace';
+
 /** Выбор групп черновика для записи в книгу (чекбоксы предпросмотра). */
 export interface ImportDraftSelection {
   concept?: boolean;
   world?: boolean;
   characters?: boolean;
   plotlines?: boolean;
+  updateMode?: ImportDraftUpdateMode;
 }
 
 export interface ImportApplyResult {
@@ -1863,6 +1869,13 @@ export interface ImportApplyResult {
   elements: number;
   characters: number;
   plotlines: number;
+  /** Сколько уже существующих сущностей изменено (21.12.2026). */
+  updated?: {
+    concept: number;
+    elements: number;
+    characters: number;
+    plotlines: number;
+  };
   skipped: string[];
 }
 

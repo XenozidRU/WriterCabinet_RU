@@ -266,8 +266,16 @@ export default function ImportTab({ book }: ImportTabProps) {
         parts.push(`мир: ${res.categories} категорий / ${res.elements} элементов`);
       if (res.characters) parts.push(`персонажи: ${res.characters}`);
       if (res.plotlines) parts.push(`сюжетные линии: ${res.plotlines}`);
+      // Обновление существующих сущностей (замечание заказчика 21.12.2026).
+      const upd = res.updated;
+      const updParts: string[] = [];
+      if (upd?.concept) updParts.push(`концепция: ${upd.concept}`);
+      if (upd?.elements) updParts.push(`элементы мира: ${upd.elements}`);
+      if (upd?.characters) updParts.push(`персонажи: ${upd.characters}`);
+      if (upd?.plotlines) updParts.push(`сюжетные линии: ${upd.plotlines}`);
       setNotice(
         `Черновик записан в книгу${parts.length ? ` (${parts.join('; ')})` : ''}.` +
+          (updParts.length ? ` Обновлено существующих: ${updParts.join('; ')}.` : '') +
           (res.skipped.length ? ` Пропущено: ${res.skipped.join('; ')}.` : '')
       );
       setDraftOpen(false);
