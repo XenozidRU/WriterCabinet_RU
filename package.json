@@ -31,6 +31,7 @@
     "smoke-voicegen": "node scripts/smoke-voicegen.mjs",
     "smoke-music": "node scripts/smoke-music.mjs",
     "live-check": "node scripts/live-check.mjs",
+    "live-sync": "node scripts/live-sync.mjs",
     "check-wp4": "electron scripts/check-wp4.js",
     "check-wp5": "electron scripts/check-wp5.js",
     "check-wp8": "electron scripts/check-wp8.js",
