@@ -130,19 +130,24 @@ export default function ConceptTab({ book }: ConceptTabProps) {
         </div>
       </div>
 
-      <div className="concept-grid">
-        {FIELDS.map((f) => (
-          <label className="field concept-field" key={f.key}>
-            <span className="field__label">{f.label}</span>
-            <textarea
-              className="input concept-field__input"
-              rows={f.rows}
-              placeholder={f.hint}
-              value={concept.fields[f.key] ?? ''}
-              onChange={(e) => setField(f.key, e.target.value)}
-            />
-          </label>
-        ))}
+      {/* Подложка-карточка под боксами полей — как карточка блока «Проанализировать
+          стиль» (02-35-15): боксы того же оттенка, что и карточка, отделены от
+          страницы её фоном и рамкой. */}
+      <div className="card concept-card">
+        <div className="concept-grid">
+          {FIELDS.map((f) => (
+            <label className="field concept-field" key={f.key}>
+              <span className="field__label">{f.label}</span>
+              <textarea
+                className="input concept-field__input"
+                rows={f.rows}
+                placeholder={f.hint}
+                value={concept.fields[f.key] ?? ''}
+                onChange={(e) => setField(f.key, e.target.value)}
+              />
+            </label>
+          ))}
+        </div>
       </div>
     </div>
   );

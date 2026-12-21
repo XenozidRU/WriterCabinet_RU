@@ -59,6 +59,43 @@ body {
   color: var(--text);
 }
 
+/* --- Скроллбары: тонкие и единые в обеих темах.
+      Стилизация ::-webkit-scrollbar убирает системные полосы прокрутки Windows
+      со стрелками (выглядят чужеродно на тёмном фоне) — во всех текстовых
+      полях, списках, модалках и на прокрутке экрана. --- */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background-color: var(--border);
+  border: 2px solid transparent;
+  border-radius: 999px;
+  background-clip: content-box;
+  min-height: 40px;
+}
+
+::-webkit-scrollbar-thumb:hover,
+::-webkit-scrollbar-thumb:active {
+  background-color: var(--muted);
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* Чекбоксы и радиокнопки во всём UI — в цвете акцента приложения
+   (раньше accent-color стоял только у .field--check, остальные были синими). */
+input[type='checkbox'],
+input[type='radio'] {
+  accent-color: var(--accent);
+}
+
 /* --- Каркас --- */
 
 .app {
@@ -356,8 +393,17 @@ body {
 .row {
   display: flex;
   flex-wrap: wrap;
+  /* По низу: кнопка в ряду с подписанными полями встаёт на одну линию
+     с полями ввода, а не растягивается на всю высоту ряда. */
+  align-items: flex-end;
   gap: 10px;
   margin-top: 12px;
+}
+
+/* В рядах отступ поля не «поднимает» его над кнопкой (см. export-scope-row). */
+.row > .field,
+.gen__picker-row > .field {
+  margin-bottom: 0;
 }
 
 code {
@@ -1788,7 +1834,12 @@ code {
 .concept-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
+  gap: 16px;
+}
+
+/* Сетка задаёт ритм сама: margin-bottom поля удваивал вертикальный зазор. */
+.concept-grid .field {
+  margin-bottom: 0;
 }
 
 @media (max-width: 900px) {
@@ -1797,9 +1848,14 @@ code {
   }
 }
 
+/* Боксы одинаковой высоты и с выравниванием низов в ряду:
+   min-height 88px (как у поля комментариев) вместо 56px — текст
+   больше не обрезается посередине строки; flex — подтягивает бокс
+   при растяжке соседнего поля. */
 .concept-field__input {
+  flex: 1 1 auto;
   resize: vertical;
-  min-height: 56px;
+  min-height: 88px;
 }
 
 /* --- Вкладка «Основы мира» --- */
