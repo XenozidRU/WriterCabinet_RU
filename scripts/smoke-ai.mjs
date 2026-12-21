@@ -318,6 +318,37 @@ try {
   }
   check('настройки: недопустимый провайдер отклонён', badProviderRejected);
 
+  // Адрес облачного провайдера (0.4.2, запрос заказчика): настройка в meta
+  // settings.cloud_base_url — сохранение/валидация/пустое + привязка в
+  // resolveChatProvider (baseUrl провайдера берётся из настройки).
+  aiSettings.save({ cloud_base_url: `${mockUrl}/api/v1` });
+  check('настройки: адрес облака сохранён и прочитан', aiSettings.get().cloud_base_url === `${mockUrl}/api/v1`);
+  let badCloudBaseRejected = false;
+  try {
+    aiSettings.save({ cloud_base_url: 'ftp://bad' });
+  } catch {
+    badCloudBaseRejected = true;
+  }
+  check('настройки: невалидный адрес облака отклонён', badCloudBaseRejected);
+  aiSettings.save({ cloud_base_url: '   ' });
+  check('настройки: пустой адрес облака → null', aiSettings.get().cloud_base_url === null);
+  // В node-контексте нет Electron safeStorage — стабим чтение ключа, чтобы
+  // проверить привязку адреса облака в resolveChatProvider (текстовый путь).
+  const secretsGetOrig = secrets.getSecret;
+  secrets.getSecret = (n) => (n === 'openrouter' ? 'test-key-123' : secretsGetOrig(n));
+  aiSettings.save({ provider: 'openrouter', allow_cloud: true, cloud_base_url: `${mockUrl}/api/v1` });
+  const rpCloud = ai.resolveChatProvider();
+  check(
+    'адрес облака: resolveChatProvider берёт baseUrl из настройки',
+    rpCloud.provider === 'openrouter' && rpCloud.baseUrl === `${mockUrl}/api/v1`,
+    `baseUrl=${rpCloud.baseUrl}`
+  );
+  aiSettings.save({ cloud_base_url: null });
+  const rpCloud2 = ai.resolveChatProvider();
+  check('адрес облака: пустой адрес → undefined (дефолт OpenRouter)', rpCloud2.baseUrl === undefined);
+  secrets.getSecret = secretsGetOrig;
+  aiSettings.save({ provider: 'ollama', allow_cloud: false });
+
   aiSettings.logUsage({ bookId: book.id, subsystem: 'chat', provider: 'ollama', model: 'mock-model', promptTokens: 10, completionTokens: 5, ok: true });
   let usage = aiSettings.usageSummary(book.id);
   check('журнал расхода: запрос записан', usage.requests === 1 && usage.ok_count === 1 && usage.prompt_tokens === 10);

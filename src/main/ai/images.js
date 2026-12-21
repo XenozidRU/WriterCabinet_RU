@@ -147,7 +147,7 @@ function getSecret(name) {
   }
 }
 
-/** Базовый URL OpenRouter: инъекция тестов → env → значение по умолчанию. */
+/** Базовый URL OpenRouter: инъекция тестов → env → настройка UI → значение по умолчанию. */
 function orBase() {
   if (typeof orBaseFn === 'function') {
     const v = orBaseFn();
@@ -155,6 +155,13 @@ function orBase() {
   }
   const env = String(process.env.AI_OPENROUTER_BASE || '').trim();
   if (env) return normBase(env);
+  // Адрес облачного провайдера из настроек (meta, settings.cloud_base_url).
+  try {
+    const fromSettings = settings.getCloudBaseUrl();
+    if (fromSettings) return normBase(fromSettings);
+  } catch {
+    // настройки ещё не настроены — идём дальше по цепочке
+  }
   return providers.OPENROUTER_BASE;
 }
 

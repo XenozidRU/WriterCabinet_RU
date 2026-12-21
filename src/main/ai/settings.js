@@ -35,6 +35,8 @@ function defaults() {
     import_reasoning_level: 'low',
     provider: 'openrouter',
     local_base_url: null,
+    // Адрес облачного провайдера (meta): null — по умолчанию OpenRouter.
+    cloud_base_url: null,
     price_tier: 'standard',
     // WP-A (план импорта больших книг): облачные провайдеры по умолчанию ЗАПРЕЩЕНЫ.
     // Явное управление: пользователь включает на экране «Модели»; пока выключено,
@@ -94,6 +96,36 @@ function setImportReasoningLevel(value) {
     .run(IMPORT_REASONING_KEY, value);
 }
 
+// Адрес облачного провайдера (21.12.2026, запрос заказчика): по умолчанию адрес
+// зашит в providers.js (https://openrouter.ai/api/v1). Поле позволяет указать
+// свой OpenRouter-совместимый адрес (роутер, прокси, зеркало). Хранится в meta —
+// тот же паттерн, что у allow_cloud/import_reasoning_level: схема БД не меняется.
+const CLOUD_BASE_KEY = 'settings.cloud_base_url';
+
+/** Адрес облачного провайдера (meta; null — значение по умолчанию OpenRouter). */
+function getCloudBaseUrl() {
+  if (!dbh) return null;
+  try {
+    const row = dbh.prepare('SELECT value FROM meta WHERE key = ?').get(CLOUD_BASE_KEY);
+    const v = row ? String(row.value).trim() : '';
+    return v || null;
+  } catch {
+    return null;
+  }
+}
+
+function setCloudBaseUrl(value) {
+  requireReady();
+  const norm = normalizeBaseUrl(value);
+  if (norm == null) {
+    dbh.prepare('DELETE FROM meta WHERE key = ?').run(CLOUD_BASE_KEY);
+  } else {
+    dbh
+      .prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+      .run(CLOUD_BASE_KEY, norm);
+  }
+}
+
 /** Нормализация адреса локального сервера (WP9): пустое → null, иначе URL. */
 function normalizeBaseUrl(value) {
   if (value == null) return null;
@@ -123,6 +155,8 @@ function get() {
     import_reasoning_level: getImportReasoningLevel(),
     provider: row.provider,
     local_base_url: row.local_base_url ?? null,
+    // Адрес облачного провайдера хранится в meta (вне model_config).
+    cloud_base_url: getCloudBaseUrl(),
     price_tier: row.price_tier,
     allow_cloud: getAllowCloud()
   };
@@ -152,6 +186,10 @@ function save(data) {
   if (data.local_base_url !== undefined) {
     // WP9: адрес локального OpenAI-совместимого сервера (или свой адрес Ollama).
     next.local_base_url = normalizeBaseUrl(data.local_base_url);
+  }
+  if (data.cloud_base_url !== undefined) {
+    // Адрес облачного провайдера (OpenRouter-совместимый роутер/прокси); хранится в meta.
+    setCloudBaseUrl(data.cloud_base_url);
   }
   if (data.price_tier !== undefined) {
     if (!PRICE_TIERS.has(data.price_tier)) throw new Error('Недопустимый ценовой пресет');
@@ -291,6 +329,8 @@ module.exports = {
   getAllowCloud,
   getImportReasoningLevel,
   setImportReasoningLevel,
+  getCloudBaseUrl,
+  setCloudBaseUrl,
   logUsage,
   usageSummary,
   usageAll,

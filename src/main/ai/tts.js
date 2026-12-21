@@ -78,6 +78,7 @@ function normBase(value) {
 /**
  * Адрес источника TTS по приоритету:
  *   model_config.tts_base_url (настройка UI) → env AI_TTS_BASE →
+ *   настройки облачного провайдера (settings.cloud_base_url) →
  *   инъекция тестов → RouterAI по умолчанию.
  */
 function ttsBase() {
@@ -89,6 +90,13 @@ function ttsBase() {
   }
   const env = String(process.env.AI_TTS_BASE || '').trim();
   if (env) return normBase(env);
+  // Общий адрес облачного провайдера (meta): TTS ходит через тот же роутер.
+  try {
+    const fromCloud = normBase(settings.getCloudBaseUrl());
+    if (fromCloud) return fromCloud;
+  } catch {
+    // настройки ещё не настроены — идём дальше по цепочке
+  }
   if (typeof ttsBaseFn === 'function') {
     const v = ttsBaseFn();
     if (v) return normBase(v);

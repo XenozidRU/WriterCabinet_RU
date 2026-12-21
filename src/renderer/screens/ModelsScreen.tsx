@@ -158,6 +158,10 @@ export default function ModelsScreen() {
   const [localKeyError, setLocalKeyError] = useState<string | null>(null);
   const [localKeyNotice, setLocalKeyNotice] = useState<string | null>(null);
 
+  // Адрес облачного провайдера (OpenRouter-совместимый роутер/прокси; пусто —
+  // по умолчанию https://openrouter.ai/api/v1). Сохраняется вместе с настройками.
+  const [cloudBaseUrl, setCloudBaseUrl] = useState('');
+
   // Проверка соединения с провайдером.
   const [checkBusy, setCheckBusy] = useState(false);
   const [checkResult, setCheckResult] = useState<{ provider: AiProvider; result: ProviderCheckResult } | null>(null);
@@ -205,6 +209,8 @@ export default function ModelsScreen() {
     setAllowCloud(view.config.allow_cloud ?? false);
     setLocalProtocol(view.config.provider === 'openai' ? 'openai' : 'ollama');
     setLocalBaseUrl(view.config.local_base_url ?? '');
+    // Адрес облачного провайдера (OpenRouter-совместимый роутер/прокси).
+    setCloudBaseUrl(view.config.cloud_base_url ?? '');
     setTextModel(view.config.text_model === 'auto' ? '' : view.config.text_model);
     setRouterModel(view.config.router_model ?? '');
     setContextModel(view.config.context_model ?? '');
@@ -282,7 +288,9 @@ export default function ModelsScreen() {
         // чтобы переключение на облако не затирало сохранённый адрес.
         ...((provider === 'ollama' || provider === 'openai')
           ? { local_base_url: localBaseUrl.trim() || null }
-          : {})
+          : {}),
+        // Адрес облачного провайдера (пусто — значение по умолчанию OpenRouter).
+        cloud_base_url: cloudBaseUrl.trim() || null
       });
       setSettings((s) => (s ? { ...s, config: saved } : s));
       setDirty(false);
@@ -700,7 +708,28 @@ export default function ModelsScreen() {
         )}
 
         {cloudUsed && (
-          <div className="models-key">
+          <>
+            {/* Адрес облачного провайдера (21.12.2026): OpenRouter-совместимый
+                роутер/прокси/зеркало; пусто — официальный OpenRouter. */}
+            <label className="field">
+              <span className="field__label">Адрес облачного провайдера</span>
+              <input
+                className="input"
+                type="text"
+                placeholder="https://openrouter.ai/api/v1 (пусто — по умолчанию)"
+                value={cloudBaseUrl}
+                autoComplete="off"
+                onChange={(e) => {
+                  setCloudBaseUrl(e.target.value);
+                  markDirty();
+                }}
+              />
+              <span className="field__hint">
+                Необязательно: OpenRouter-совместимый адрес (роутер, прокси, зеркало). Пусто —
+                официальный OpenRouter. Сохраняется кнопкой «Сохранить».
+              </span>
+            </label>
+            <div className="models-key">
             <div className="models-key__status">
               {settings.hasOpenRouterKey ? (
                 <span className="status-ok">Ключ OpenRouter сохранён (зашифрован, DPAPI)</span>
@@ -746,7 +775,8 @@ export default function ModelsScreen() {
             </div>
             {keyError && <p className="status-err">{keyError}</p>}
             {keyNotice && !keyError && <p className="status-ok">{keyNotice}</p>}
-          </div>
+            </div>
+          </>
         )}
 
         <div className="row">

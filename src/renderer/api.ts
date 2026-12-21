@@ -984,6 +984,12 @@ export interface AiSettingsConfig {
   provider: AiProvider;
   /** Адрес локального OpenAI-совместимого сервера или свой адрес Ollama (WP9). */
   local_base_url: string | null;
+  /**
+   * Адрес облачного провайдера (OpenRouter-совместимый роутер/прокси/зеркало).
+   * Хранится в meta (вне model_config); null — по умолчанию
+   * https://openrouter.ai/api/v1. (21.12.2026)
+   */
+  cloud_base_url: string | null;
   price_tier: AiPriceTier;
   /**
    * WP-A (план импорта больших книг): разрешение облачных провайдеров.

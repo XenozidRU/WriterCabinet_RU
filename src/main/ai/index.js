@@ -51,13 +51,17 @@ const syncTimers = new Map();
 const SYNC_DEBOUNCE_MS = 8000;
 
 /**
- * Переопределение эндпоинта, совместимого с OpenRouter (переменная окружения
- * AI_OPENROUTER_BASE). Нужно для тестов через сторонние роутеры (например,
- * RouterAI); в «боевом» режиме не используется. Возвращает undefined, если не задан.
+ * Адрес облачного провайдера по приоритету: env AI_OPENROUTER_BASE (переопределение
+ * для тестов через сторонние роутеры, например RouterAI) → настройка UI
+ * settings.cloud_base_url (meta; свой OpenRouter-совместимый адрес — роутер/прокси) →
+ * undefined (провайдер возьмёт https://openrouter.ai/api/v1 по умолчанию).
  */
 function orBaseUrl() {
   const u = String(process.env.AI_OPENROUTER_BASE || '').trim();
-  return u || undefined;
+  if (u) return u;
+  // Адрес облачного провайдера из настроек (meta, settings.cloud_base_url);
+  // пуст — undefined, провайдер возьмёт https://openrouter.ai/api/v1 по умолчанию.
+  return settings.getCloudBaseUrl() || undefined;
 }
 
 function configure({ db, windowGetter, ollamaBaseUrl: baseUrl }) {
