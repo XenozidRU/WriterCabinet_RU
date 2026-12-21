@@ -377,13 +377,21 @@ export default function ModelsScreen() {
       ? { baseUrl: localBaseUrl.trim() }
       : undefined;
 
+  // 0.4.3: черновик адреса облачного провайдера — та же схема, что у локального
+  // сервера (WP9): проверка соединения и список моделей учитывают введённый
+  // адрес ещё до нажатия «Сохранить настройки».
+  const cloudOpts: api.AiProviderOpts | undefined =
+    (provider !== 'ollama' && provider !== 'openai') && cloudBaseUrl.trim()
+      ? { baseUrl: cloudBaseUrl.trim() }
+      : undefined;
+
   const checkProvider = async () => {
     const target: api.AiModelsProvider =
       provider === 'ollama' ? 'ollama' : provider === 'openai' ? 'openai' : 'openrouter';
     setCheckBusy(true);
     setCheckResult(null);
     try {
-      const result = await api.checkAiProvider(target, target === 'openrouter' ? undefined : localOpts);
+      const result = await api.checkAiProvider(target, target === 'openrouter' ? cloudOpts : localOpts);
       setCheckResult({ provider: target, result });
     } catch (e) {
       setCheckResult({ provider: target, result: { ok: false, error: dialogError(e) } });
@@ -398,7 +406,7 @@ export default function ModelsScreen() {
     setListBusy(true);
     setListError(null);
     try {
-      const list = await api.listAiModels(target, target === 'openrouter' ? undefined : localOpts);
+      const list = await api.listAiModels(target, target === 'openrouter' ? cloudOpts : localOpts);
       setModelList(list);
       if (list.length === 0) {
         setListError(
@@ -726,7 +734,9 @@ export default function ModelsScreen() {
               />
               <span className="field__hint">
                 Необязательно: OpenRouter-совместимый адрес (роутер, прокси, зеркало). Пусто —
-                официальный OpenRouter. Сохраняется кнопкой «Сохранить».
+                официальный OpenRouter. «Проверить соединение» и список моделей учитывают адрес
+                сразу; чтобы он действовал в чате и других задачах, нажмите «Сохранить настройки»
+                внизу экрана.
               </span>
             </label>
             <div className="models-key">
@@ -790,6 +800,17 @@ export default function ModelsScreen() {
                 : `Ошибка: ${checkResult.result.error}`}
             </span>
           )}
+          {/* 0.4.3: проверка учла адрес из поля, но он ещё не сохранён — чат и
+              остальные задачи пойдут по сохранённому (старому) адресу. */}
+          {checkResult?.result.ok &&
+            provider !== 'ollama' &&
+            provider !== 'openai' &&
+            cloudBaseUrl.trim() !== (settings?.config?.cloud_base_url ?? '') && (
+              <span className="status-warn">
+                Проверка учла адрес из поля, но он не сохранён: нажмите «Сохранить настройки»
+                внизу экрана, иначе чат пойдёт по прежнему адресу.
+              </span>
+            )}
         </div>
       </div>
 
