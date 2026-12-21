@@ -16,6 +16,7 @@
 //      с WP18 кнопка «Аудио» активна и открывает экран озвучки), экран «Режим «Обложки»» со встроенной студией, списком
 //      серий и книг; обложка серии применяется и сбрасывается (IPC + UI
 //      библиотеки); обложка книги через студию (setCover/coverInfo/resetCover);
+//      хвост WP2: перенос книги между сериями через UI («Перенести в серию…»);
 //   5) WP11: вкладка «Импорт» на вкладках книги, 4 шага; импорт TXT-файла
 //      и разбиение на главы без ИИ (шаги 1 и 3);
 //   6) WP10: кнопка «Синхронизировать по тексту сцены» на вкладке «Текст»
@@ -24,9 +25,10 @@
 //      14 пресетов, «Сгенерировать»/«Создать обложку», «Текущая обложка»,
 //      «Галерея книги»); экран «Модели»: сегмент «Локально» (Ollama /
 //      OpenAI-совместимый + адрес), секция «Модель изображений»;
-//   8) промпты фазы 2: 18 промптов в реестре (7 новых ключей), группы
-//      «Синхронизация», «Импорт книги», «Арт-студия» видны в
-//      «Настройки → ИИ → Промпты» (критерий 10.1.7).
+//   8) промпты фазы 2: 20 промптов в реестре (8 новых ключей, включая
+//      import_completeness_check из WP-D), группы «Синхронизация»,
+//      «Импорт книги», «Арт-студия» видны в «Настройки → ИИ → Промпты»
+//      (критерий 10.1.7).
 // Запуск: npm run check-phase2 — требуется предварительный npm run build
 // (окно грузит dist/renderer/index.html). Временная БД удаляется после проверки.
 // ============================================================================
@@ -297,6 +299,9 @@ async function main() {
     out.seriesId = series.id;
     const book = await window.api.library.createBook({ title: 'E2E-книга M2', seriesId: series.id });
     out.bookId = book.id;
+    // Хвост WP2 (перенос книги между сериями): целевая серия для проверки UI.
+    const series2 = await window.api.library.createSeries('E2E-серия цель');
+    out.series2Id = series2.id;
     // Ассет изображения создаём напрямую (диалог выбора файла в проверке не воспроизводим).
     out.assetId = window.__m2AssetId;
     return out;
@@ -360,6 +365,55 @@ async function main() {
   })()`);
   check('UI библиотеки: серия с обложкой — «Заменить обложку»/«Убрать обложку»',
     libUi.seriesShown && libUi.replace && libUi.remove, JSON.stringify(libUi));
+
+  // 5а. Хвост WP2: перенос книги между сериями через UI (меню «⋮» →
+  // «Перенести в серию…» → диалог с селект; moveBook в API был с WP2).
+  const moveFlow = await evalIn(`(async () => {
+    const out = {};
+    const card = [...document.querySelectorAll('.book-card')].find((c) => c.innerText.includes('E2E-книга M2'));
+    if (!card) return { error: 'карточка книги не найдена' };
+    card.querySelector('.book-card__menu-btn').click();
+    await new Promise((r) => setTimeout(r, 250));
+    const moveItem = [...document.querySelectorAll('.book-card__menu [role="menuitem"]')]
+      .find((b) => b.textContent.trim() === 'Перенести в серию…');
+    out.menuItem = !!moveItem;
+    if (!moveItem) return out;
+    moveItem.click();
+    await new Promise((r) => setTimeout(r, 300));
+    const dlg = document.querySelector('[role="dialog"]');
+    out.dialog = !!dlg;
+    if (!dlg) return out;
+    out.title = dlg.querySelector('.modal__title')?.textContent.trim() ?? null;
+    const sel = dlg.querySelector('select');
+    out.preselect = sel && sel.selectedIndex >= 0 ? sel.options[sel.selectedIndex].textContent.trim() : null;
+    const opt = [...sel.options].find((o) => o.textContent.trim() === 'E2E-серия цель');
+    if (!opt) return out;
+    sel.value = opt.value;
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 150));
+    const submitBtn = [...dlg.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Перенести');
+    if (!submitBtn) return out;
+    submitBtn.click();
+    await new Promise((r) => setTimeout(r, 800));
+    const list = await window.api.library.list();
+    out.seriesIdAfter = list.books.find((b) => b.id === ${coverState.bookId})?.series_id ?? null;
+    const card2 = [...document.querySelectorAll('.book-card')].find((c) => c.innerText.includes('E2E-книга M2'));
+    out.badge = card2 ? card2.innerText.includes('E2E-серия цель') : false;
+    return out;
+  })()`);
+  check('хвост WP2: меню «⋮» книги содержит «Перенести в серию…»', moveFlow.menuItem === true, JSON.stringify(moveFlow));
+  check('хвост WP2: диалог переноса — заголовок с названием книги, текущая серия предвыбрана',
+    moveFlow.dialog === true && !!moveFlow.title && moveFlow.title.includes('E2E-книга M2') &&
+    moveFlow.preselect === 'E2E-серия M2', JSON.stringify(moveFlow));
+  check('хвост WP2: перенос через UI — серия изменена (БД) и бейдж на карточке обновлён',
+    moveFlow.seriesIdAfter === coverState.series2Id && moveFlow.badge === true, JSON.stringify(moveFlow));
+
+  // Возврат в исходное состояние: целевая серия удаляется (книга остаётся,
+  // series_id → NULL — решение схемы №4), экран перезагружается для дальнейших шагов.
+  await evalIn(`window.api.library.deleteSeries(${coverState.series2Id})`);
+  await win.webContents.reload();
+  await new Promise((resolve) => win.webContents.once('did-finish-load', resolve));
+  await sleep(900);
 
   // 6. WP11: вкладка «Импорт» и шаги 1/3 (без ИИ).
   const opened = await evalIn(`(() => {
@@ -510,14 +564,15 @@ async function main() {
   // 10. Промпты фазы 2 (критерий 10.1.7).
   const promptList = await evalIn(`window.api.prompts.list()`);
   const newKeys = ['sync_system', 'sync_task', 'import_concept_chunk', 'import_concept_reduce',
-    'import_scenes_task', 'cover_task', 'cover_improve_task'];
+    'import_completeness_check', 'import_scenes_task', 'cover_task', 'cover_improve_task'];
   const oldKeys = ['chat_system', 'scene_style', 'scene_task', 'humanize', 'style_analysis_system',
     'style_analysis_task', 'edit_rewrite', 'edit_shorten', 'edit_continue', 'edit_improve', 'edit_check'];
   const keys = promptList.map((p) => p.key);
-  // Критерий фазы 2 — присутствие её 18 ключей (11 фазы 1 + 7 новых). Фаза 3
-  // (WP17) добавила narration_tag, поэтому всего в реестре теперь 19.
-  check('промпты: ключи фазы 2 в реестре (11 + 7 новых; + narration_tag фазы 3 = 19)',
-    promptList.length === 19 && newKeys.every((k) => keys.includes(k)) && oldKeys.every((k) => keys.includes(k)),
+  // Критерий фазы 2 — присутствие её ключей (11 фазы 1 + 8 новых, включая
+  // import_completeness_check из WP-D «импорт больших книг», 20.12.2026).
+  // Фаза 3 (WP17) добавила narration_tag — всего в реестре 20.
+  check('промпты: ключи фазы 2 в реестре (11 + 8 новых; + narration_tag фазы 3 = 20)',
+    promptList.length === 20 && newKeys.every((k) => keys.includes(k)) && oldKeys.every((k) => keys.includes(k)),
     `count=${promptList.length}`);
 
   const navSettings = await clickNav('Настройки');

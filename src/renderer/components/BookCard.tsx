@@ -13,11 +13,13 @@ interface BookCardProps {
   onDelete: (book: BookView) => void;
   /** Отладка №5: «Импорт…» в меню для пустой книги (открывает вкладку «Импорт»). */
   onImport?: (book: BookView) => void;
+  /** Хвост WP2: «Перенести в серию…» — перенос книги между сериями (IPC book:move). */
+  onMove?: (book: BookView) => void;
 }
 
 // Карточка книги (ТЗ 5.1.1): обложка, название, серия; меню «⋮» —
 // переименование, обложка, удаление. Клик по карточке открывает книгу.
-export default function BookCard({ book, coverUrl, onOpen, onContinue, onRename, onCover, onDelete, onImport }: BookCardProps) {
+export default function BookCard({ book, coverUrl, onOpen, onContinue, onRename, onCover, onDelete, onImport, onMove }: BookCardProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const boxRef = useRef<HTMLDivElement>(null);
   // Отладка №1: меню открывалось position:absolute внутри карточки (148 px) и при
@@ -143,6 +145,12 @@ export default function BookCard({ book, coverUrl, onOpen, onContinue, onRename,
           <button type="button" role="menuitem" onClick={() => { setMenuOpen(false); onRename(book); }}>
             Переименовать…
           </button>
+          {/* Хвост WP2: перенос книги между сериями (moveBook в API с WP2, UI — позже). */}
+          {onMove && (
+            <button type="button" role="menuitem" onClick={() => { setMenuOpen(false); onMove(book); }}>
+              Перенести в серию…
+            </button>
+          )}
           <button type="button" role="menuitem" onClick={() => { setMenuOpen(false); onCover(book); }}>
             {book.cover_image_id ? 'Заменить обложку…' : 'Загрузить обложку…'}
           </button>

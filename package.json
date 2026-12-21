@@ -1,7 +1,7 @@
 {
   "name": "kabir-cabinet",
   "productName": "Кабинет Кабира",
-  "version": "0.4.5",
+  "version": "0.4.6",
   "description": "«Кабинет Кабира» — локальное десктоп-приложение для написания книг с ИИ-помощью (этап 0: каркас)",
   "main": "src/main/main.js",
   "private": true,
@@ -36,6 +36,7 @@
     "check-wp8": "electron scripts/check-wp8.js",
     "check-phase2": "electron scripts/check-phase2.js",
     "check-audio": "electron scripts/check-audio.js",
+    "check-music": "electron scripts/check-music.js",
     "sync-schema": "node scripts/sync-schema.mjs",
     "check-menu": "electron scripts/check-menu.js",
     "icon": "node scripts/make-icon.mjs",

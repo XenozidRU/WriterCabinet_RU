@@ -6,8 +6,9 @@
 //   1) рендерер смонтирован без ошибок;
 //   2) preload-белый список видит namespace voicegen (12 методов + 3 события);
 //   3) боковая панель: кнопка «Аудио» активна, переход открывает экран «Аудио»
-//      с вкладками «Озвучка»/«Голоса»/«Музыка»; вкладка «Музыка» — заглушка
-//      (решение О8); вкладка «Голоса» — панель голосов книги;
+//      с вкладками «Озвучка»/«Голоса»/«Музыка»; вкладка «Музыка» — полноценная
+//      (WP19; подробная проверка — scripts/check-music.js); вкладка «Голоса» —
+//      панель голосов книги;
 //   4) end-to-end озвучки через мок TTS-сервера (как Strata, ключ обязателен):
 //      книга → главы → сегменты → голос повествования → генерация (события
 //      прогресса приходят в рендерер) → монтаж → экспорт WAV и MP3 на диск;
@@ -222,14 +223,17 @@ async function main() {
     audioScreen.bookField && audioScreen.narratorField,
     JSON.stringify(audioScreen));
 
-  // 6. Вкладка «Музыка» — заглушка (решение О8).
+  // 6. Вкладка «Музыка» — полноценная вкладка WP19 (заглушка О8 заменена;
+  //    подробная проверка вкладки — scripts/check-music.js).
   const musicTab = await clickProjectTab('Музыка');
   await sleep(400);
-  const musicStub = await evalIn(`(() => {
+  const musicUi = await evalIn(`(() => {
     const t = document.body.innerText;
-    return { stub: t.includes('решение О8') || t.includes('будут добавлены в следующем этапе') };
+    const loadBtn = [...document.querySelectorAll('button')].some((b) => b.textContent.trim() === 'Загрузить дорожку');
+    return { heading: t.includes('Музыка'), note: t.includes('Фоновые WAV-дорожки'), loadBtn };
   })()`);
-  check('вкладка «Музыка»: заглушка (решение О8)', musicTab && musicStub.stub, JSON.stringify(musicStub));
+  check('вкладка «Музыка»: полноценная вкладка WP19 (не заглушка)',
+    musicTab && musicUi.heading && musicUi.note && musicUi.loadBtn, JSON.stringify(musicUi));
   await clickProjectTab('Озвучка');
   await sleep(300);
 

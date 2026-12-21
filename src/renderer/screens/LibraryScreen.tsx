@@ -8,6 +8,7 @@ import {
   getDbStatus,
   isElectron,
   listLibrary,
+  moveBook,
   openDataFolder,
   pickBookCover,
   pickSeriesCover,
@@ -31,6 +32,7 @@ type DialogState =
   | { kind: 'book-form'; book?: BookView }
   | { kind: 'delete-series'; series: SeriesView }
   | { kind: 'delete-book'; book: BookView }
+  | { kind: 'move-book'; book: BookView }
   | null;
 
 function errorMessage(e: unknown): string {
@@ -163,6 +165,63 @@ function BookFormDialog({
           </button>
           <button type="submit" className="btn" disabled={busy || !title.trim()}>
             {book ? 'Сохранить' : 'Создать книгу'}
+          </button>
+        </div>
+      </form>
+    </Dialog>
+  );
+}
+
+// Хвост WP2: перенос книги между сериями (moveBook в API с WP2; UI добавлен позже).
+// Селект целевой серии: «Без серии» или любая серия; текущая серия предвыбрана.
+function MoveBookDialog({
+  book,
+  seriesList,
+  onClose,
+  onSubmit
+}: {
+  book: BookView;
+  seriesList: SeriesView[];
+  onClose: () => void;
+  onSubmit: (seriesId: number | null) => Promise<void>;
+}) {
+  const [seriesId, setSeriesId] = useState<string>(book.series_id != null ? String(book.series_id) : '');
+  const [err, setErr] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setErr(null);
+    try {
+      await onSubmit(seriesId === '' ? null : Number(seriesId));
+    } catch (e2) {
+      setErr(errorMessage(e2));
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Dialog title={`Перенести книгу «${book.title}»`} onClose={onClose}>
+      <form onSubmit={(e) => void submit(e)}>
+        <label className="field">
+          <span>Серия</span>
+          <select className="input" value={seriesId} onChange={(e) => setSeriesId(e.target.value)} autoFocus>
+            <option value="">Без серии</option>
+            {seriesList.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.name}
+              </option>
+            ))}
+          </select>
+        </label>
+        {err && <p className="status-err">{err}</p>}
+        <div className="row row--end">
+          <button type="button" className="btn btn--ghost" onClick={onClose}>
+            Отмена
+          </button>
+          <button type="submit" className="btn" disabled={busy}>
+            {busy ? 'Перенос…' : 'Перенести'}
           </button>
         </div>
       </form>
@@ -343,6 +402,12 @@ export default function LibraryScreen({ onOpenBook, onContinueBook, onImportBook
     setDialog(null);
   };
 
+  // Хвост WP2: перенос книги в серию / из серии (seriesId = null — «Без серии»).
+  const submitMoveBook = async (book: BookView, seriesId: number | null) => {
+    await runAndRefresh(() => moveBook(book.id, seriesId));
+    setDialog(null);
+  };
+
   const confirmDeleteSeries = async (series: SeriesView) => {
     await runAndRefresh(() => deleteSeries(series.id));
     setDialog(null);
@@ -401,6 +466,7 @@ export default function LibraryScreen({ onOpenBook, onContinueBook, onImportBook
     onContinue: onContinueBook,
     onImport: onImportBook,
     onRename: (b: BookView) => setDialog({ kind: 'book-form', book: b }),
+    onMove: (b: BookView) => setDialog({ kind: 'move-book', book: b }),
     onCover: (b: BookView) => void changeCover(b),
     onDelete: (b: BookView) => setDialog({ kind: 'delete-book', book: b })
   });
@@ -651,6 +717,14 @@ export default function LibraryScreen({ onOpenBook, onContinueBook, onImportBook
           confirmLabel="Удалить книгу"
           onClose={() => setDialog(null)}
           onConfirm={() => confirmDeleteBook(dialog.book)}
+        />
+      )}
+      {dialog?.kind === 'move-book' && (
+        <MoveBookDialog
+          book={dialog.book}
+          seriesList={data?.series ?? []}
+          onClose={() => setDialog(null)}
+          onSubmit={(seriesId) => submitMoveBook(dialog.book, seriesId)}
         />
       )}
     </section>
