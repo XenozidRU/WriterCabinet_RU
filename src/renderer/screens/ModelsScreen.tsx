@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import * as api from '../api';
 import type {
   AiPriceTier,
@@ -94,30 +94,106 @@ function fmtDateTime(iso: string): string {
   return Number.isNaN(d.getTime()) ? iso : d.toLocaleString('ru-RU');
 }
 
-// Поле «модель»: пусто = «Авто». Datalist подставляет известные модели провайдера.
+// Поле «модель»: пусто = «Авто». Выпадающая панель прокручивается и имеет
+// поиск (0.4.4): нативный datalist со списком из сотен моделей не прокручивался,
+// и пункт «Авто» в нём отсутствовал (пустое значение — это placeholder).
 function ModelField(props: {
   label: string;
   hint: string;
   value: string;
   disabled?: boolean;
-  datalistId?: string;
+  options: string[];
   placeholder?: string;
   onChange: (v: string) => void;
 }) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const searchRef = useRef<HTMLInputElement | null>(null);
+
+  // Закрытие по клику вне панели.
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener('mousedown', onDown);
+    return () => document.removeEventListener('mousedown', onDown);
+  }, [open]);
+
+  useEffect(() => {
+    if (open) searchRef.current?.focus();
+    else setQuery('');
+  }, [open]);
+
+  const q = query.trim().toLowerCase();
+  const filtered = q ? props.options.filter((o) => o.toLowerCase().includes(q)) : props.options;
+
   return (
-    <label className="field">
+    <div className="field" ref={rootRef}>
       <span className="field__label">{props.label}</span>
-      <input
-        className="input"
-        type="text"
-        list={props.datalistId}
-        placeholder={props.placeholder ?? 'Авто'}
-        value={props.value}
-        disabled={props.disabled}
-        onChange={(e) => props.onChange(e.target.value)}
-      />
+      <div className="mpick">
+        <input
+          className="input"
+          type="text"
+          placeholder={props.placeholder ?? 'Авто'}
+          value={props.value}
+          disabled={props.disabled}
+          onChange={(e) => props.onChange(e.target.value)}
+        />
+        <button
+          type="button"
+          className="mpick__caret"
+          disabled={props.disabled}
+          aria-label="Открыть список моделей"
+          onClick={() => setOpen((v) => !v)}
+        >
+          ▾
+        </button>
+        {open && (
+          <div className="mpick__panel">
+            <input
+              ref={searchRef}
+              className="input mpick__search"
+              type="text"
+              placeholder="Поиск модели…"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') setOpen(false);
+              }}
+            />
+            <div className="mpick__list">
+              <button
+                type="button"
+                className={`mpick__item${props.value === '' ? ' mpick__item--active' : ''}`}
+                onClick={() => {
+                  props.onChange('');
+                  setOpen(false);
+                }}
+              >
+                Авто (пустое значение)
+              </button>
+              {filtered.map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  className={`mpick__item${props.value === m ? ' mpick__item--active' : ''}`}
+                  onClick={() => {
+                    props.onChange(m);
+                    setOpen(false);
+                  }}
+                >
+                  {m}
+                </button>
+              ))}
+              {filtered.length === 0 && <span className="mpick__empty">Ничего не найдено — можно ввести вручную</span>}
+            </div>
+          </div>
+        )}
+      </div>
       <span className="field__hint">{props.hint}</span>
-    </label>
+    </div>
   );
 }
 
@@ -166,7 +242,7 @@ export default function ModelsScreen() {
   const [checkBusy, setCheckBusy] = useState(false);
   const [checkResult, setCheckResult] = useState<{ provider: AiProvider; result: ProviderCheckResult } | null>(null);
 
-  // Список моделей провайдера (datalist).
+  // Список моделей провайдера (выпадающие панели ModelField).
   const [modelList, setModelList] = useState<string[]>([]);
   const [listBusy, setListBusy] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
@@ -823,11 +899,6 @@ export default function ModelsScreen() {
           </button>
         </div>
         {listError && <p className="status-warn">{listError}</p>}
-        <datalist id="models-list">
-          {modelList.map((m) => (
-            <option key={m} value={m} />
-          ))}
-        </datalist>
 
         <div className="models-grid">
           <ModelField
@@ -839,7 +910,7 @@ export default function ModelsScreen() {
             }
             value={textModel}
             placeholder={provider === 'openai' ? 'Модель локального сервера' : undefined}
-            datalistId="models-list"
+            options={modelList}
             onChange={(v) => {
               setTextModel(v);
               markDirty();
@@ -849,7 +920,7 @@ export default function ModelsScreen() {
             label="Роутер"
             hint="Модель-классификатор для режима «Авто»; пусто — Auto"
             value={routerModel}
-            datalistId="models-list"
+            options={modelList}
             onChange={(v) => {
               setRouterModel(v);
               markDirty();
@@ -859,7 +930,7 @@ export default function ModelsScreen() {
             label="Поиск контекста (RAG)"
             hint="Модель для подбора фрагментов книги в контекст; пусто — Auto"
             value={contextModel}
-            datalistId="models-list"
+            options={modelList}
             onChange={(v) => {
               setContextModel(v);
               markDirty();
@@ -869,7 +940,7 @@ export default function ModelsScreen() {
             label="Резервная модель"
             hint="Включается при ошибке основной; пусто — Auto"
             value={fallbackModel}
-            datalistId="models-list"
+            options={modelList}
             onChange={(v) => {
               setFallbackModel(v);
               markDirty();
