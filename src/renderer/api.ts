@@ -974,6 +974,13 @@ export interface AiSettingsConfig {
   context_model: string | null;
   fallback_model: string | null;
   reasoning_level: AiReasoningLevel;
+  /**
+   * WP-AB (A/B-тест ризонинга, 21.12.2026): уровень ризонинга анализа импорта
+   * (шаг 2: map → слияние/reduce → проверка полноты). Хранится в meta
+   * (вне model_config), по умолчанию 'low'. Значение 'off' исключено решением
+   * по итогам A/B-теста: полное отключение ризонинга роняло надёжность разбора.
+   */
+  import_reasoning_level: AiReasoningLevel;
   provider: AiProvider;
   /** Адрес локального OpenAI-совместимого сервера или свой адрес Ollama (WP9). */
   local_base_url: string | null;

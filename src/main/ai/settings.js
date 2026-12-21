@@ -30,6 +30,9 @@ function defaults() {
     context_model: null,
     fallback_model: null,
     reasoning_level: 'medium',
+    // WP-AB (A/B-тест ризонинга, 21.12.2026): уровень ризонинга для анализа
+    // импорта — по умолчанию 'low' (см. getImportReasoningLevel ниже).
+    import_reasoning_level: 'low',
     provider: 'openrouter',
     local_base_url: null,
     price_tier: 'standard',
@@ -62,6 +65,35 @@ function setAllowCloud(allowed) {
     .run(ALLOW_CLOUD_KEY, allowed ? '1' : '0');
 }
 
+// WP-AB (A/B-тест ризонинга, 21.12.2026): уровень ризонинга для анализа импорта
+// (шаг 2: map → слияние/reduce → проверка полноты). Хранится в meta — тот же
+// паттерн, что у allow_cloud; схема БД не меняется. Значения — только
+// low/medium/high: 'off' исключён решением по итогам A/B-теста (полное
+// отключение ризонинга роняет надёжность разбора reduce и тихо теряет
+// сущности). Дефолт — 'low': надёжность как у medium при ~34% меньшем расходе
+// токенов и ~36% меньшем времени (отчёт ab-ризонинг\ОТЧЁТ-ab-тест-ризонинга.md).
+const IMPORT_REASONING_KEY = 'settings.import_reasoning_level';
+
+/** Уровень ризонинга анализа импорта (meta; по умолчанию 'low'). */
+function getImportReasoningLevel() {
+  if (!dbh) return 'low';
+  try {
+    const row = dbh.prepare('SELECT value FROM meta WHERE key = ?').get(IMPORT_REASONING_KEY);
+    const v = row ? row.value : null;
+    return REASONING_LEVELS.has(v) ? v : 'low';
+  } catch {
+    return 'low';
+  }
+}
+
+function setImportReasoningLevel(value) {
+  requireReady();
+  if (!REASONING_LEVELS.has(value)) throw new Error('Недопустимый уровень ризонинга импорта');
+  dbh
+    .prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+    .run(IMPORT_REASONING_KEY, value);
+}
+
 /** Нормализация адреса локального сервера (WP9): пустое → null, иначе URL. */
 function normalizeBaseUrl(value) {
   if (value == null) return null;
@@ -87,6 +119,8 @@ function get() {
     context_model: row.context_model,
     fallback_model: row.fallback_model,
     reasoning_level: row.reasoning_level,
+    // WP-AB: хранится в meta, не в model_config (как allow_cloud).
+    import_reasoning_level: getImportReasoningLevel(),
     provider: row.provider,
     local_base_url: row.local_base_url ?? null,
     price_tier: row.price_tier,
@@ -125,6 +159,8 @@ function save(data) {
   }
   // WP-A: разрешение облачных провайдеров хранится в meta (вне model_config).
   if (data.allow_cloud !== undefined) setAllowCloud(Boolean(data.allow_cloud));
+  // WP-AB: уровень ризонинга импорта — там же, в meta (валидация внутри).
+  if (data.import_reasoning_level !== undefined) setImportReasoningLevel(data.import_reasoning_level);
   dbh
     .prepare(
       `UPDATE model_config
@@ -253,6 +289,8 @@ module.exports = {
   get,
   save,
   getAllowCloud,
+  getImportReasoningLevel,
+  setImportReasoningLevel,
   logUsage,
   usageSummary,
   usageAll,

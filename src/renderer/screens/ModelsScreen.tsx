@@ -34,6 +34,16 @@ const REASONING: { id: AiReasoningLevel; label: string; hint: string }[] = [
   { id: 'high', label: 'Высокий', hint: 'Глубокий анализ: медленнее и дороже' }
 ];
 
+// WP-AB (A/B-тест ризонинга, 21.12.2026): отдельный уровень для анализа книги
+// при импорте (map → слияние → проверка полноты). 'off' не предлагается —
+// исключён решением: полное отключение ризонинга роняло надёжность разбора
+// reduce и тихо теряло сущности. Дефолт 'low' — победитель A/B-теста.
+const IMPORT_REASONING: { id: AiReasoningLevel; label: string; hint: string }[] = [
+  { id: 'low', label: 'Низкий', hint: 'По умолчанию: быстро и дёшево; качество слияния оптимально (A/B-тест 21.12)' },
+  { id: 'medium', label: 'Средний', hint: 'Медленнее и дороже; если низкого уровня не хватает' },
+  { id: 'high', label: 'Высокий', hint: 'Глубокий анализ: самый дорогой вариант' }
+];
+
 const PRICE_TIERS: { id: AiPriceTier; label: string; hint: string }[] = [
   { id: 'budget', label: 'Дешёвые', hint: 'Пресет групп дешёвых моделей' },
   { id: 'standard', label: 'Сбалансированные', hint: 'Пресет сбалансированных моделей (по умолчанию)' },
@@ -124,6 +134,8 @@ export default function ModelsScreen() {
   const [contextModel, setContextModel] = useState('');
   const [fallbackModel, setFallbackModel] = useState('');
   const [reasoning, setReasoning] = useState<AiReasoningLevel>('medium');
+  // WP-AB: уровень ризонинга анализа импорта (по умолчанию 'low').
+  const [importReasoning, setImportReasoning] = useState<AiReasoningLevel>('low');
   const [priceTier, setPriceTier] = useState<AiPriceTier>('standard');
   const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -198,6 +210,7 @@ export default function ModelsScreen() {
     setContextModel(view.config.context_model ?? '');
     setFallbackModel(view.config.fallback_model ?? '');
     setReasoning(view.config.reasoning_level);
+    setImportReasoning(view.config.import_reasoning_level ?? 'low');
     setPriceTier(view.config.price_tier);
     setImageModelDraft(view.config.image_model ?? '');
     // WP15: модель озвучки и адрес источника облачного TTS.
@@ -256,6 +269,8 @@ export default function ModelsScreen() {
         context_model: contextModel.trim() || null,
         fallback_model: fallbackModel.trim() || null,
         reasoning_level: reasoning,
+        // WP-AB: уровень ризонинга анализа импорта (дефолт 'low').
+        import_reasoning_level: importReasoning,
         price_tier: priceTier,
         // WP12: модель изображений (пусто — не выбрана).
         image_model: imageModel.trim() || null,
@@ -829,6 +844,32 @@ export default function ModelsScreen() {
               </button>
             ))}
           </div>
+        </div>
+
+        <div className="field">
+          <span className="field__label">Уровень рассуждений для импорта</span>
+          <div className="seg" role="group" aria-label="Уровень рассуждений для импорта">
+            {IMPORT_REASONING.map((r) => (
+              <button
+                key={r.id}
+                type="button"
+                className={`seg__btn${importReasoning === r.id ? ' seg__btn--active' : ''}`}
+                title={r.hint}
+                onClick={() => {
+                  setImportReasoning(r.id);
+                  markDirty();
+                }}
+              >
+                {r.label}
+              </button>
+            ))}
+          </div>
+          {/* WP-AB: отдельный от чата уровень; 'off' не предлагается — исключён
+              решением по итогам A/B-теста (21.12.2026). */}
+          <span className="field__hint">
+            Анализ книги при импорте: разбор глав, слияние и проверка полноты.
+            На чат и озвучку не влияет.
+          </span>
         </div>
 
         <div className="field">

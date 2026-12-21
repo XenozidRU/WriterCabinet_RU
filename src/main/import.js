@@ -1008,7 +1008,12 @@ async function runStep2(bid, ctrl, units, opts = {}) {
       apiKey: rp.apiKey,
       baseUrl: rp.provider === 'ollama' ? ollamaBaseUrl : rp.baseUrl,
       model,
-      reasoningLevel: rp.cfg.reasoning_level,
+      // WP-AB (A/B-тест ризонинга, 21.12.2026): для пайплайна анализа (map →
+      // reduce → проверка полноты) — отдельная настройка импорта с дефолтом
+      // 'low', а не глобальная чатная. 'off' исключён решением: полное
+      // отключение ризонинга роняло надёжность разбора и тихо теряло сущности;
+      // 'low' даёт ту же надёжность при ~34% меньшем расходе токенов.
+      reasoningLevel: aiSettings.getImportReasoningLevel(),
       signal: ctrl.signal
     };
     const logIt = (messages, res, ok) => {

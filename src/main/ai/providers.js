@@ -265,7 +265,7 @@ async function openAIChatStream(opts, onChunk) {
     label = 'Сервер',
     attribution = false,   // заголовки OpenRouter (HTTP-Referer, X-Title)
     includeUsage = false,  // тело usage: {include: true} (OpenRouter)
-    withReasoning = false  // reasoning.effort + повтор без него при 400 (OpenRouter)
+    withReasoning = false  // reasoning.effort + повтор без него при 400 (OpenRouter и локальный сервер)
   } = opts || {};
 
   if (!model) throw new ProviderError(`${label}: модель не задана`);
@@ -552,9 +552,13 @@ async function ollamaChatStream({ baseUrl, model, messages, options, maxTokens, 
 async function chatStream({ provider, ...rest }, onChunk) {
   if (provider === 'openrouter') return openRouterChatStream(rest, onChunk);
   if (provider === 'ollama') return ollamaChatStream(rest, onChunk);
-  // 'openai' — любой OpenAI-совместимый сервер (WP9): без атрибуции/usage/reasoning.
+  // 'openai' — любой OpenAI-совместимый сервер (WP9): без атрибуции/usage.
+  // WP-AB (21.12.2026): reasoning.effort теперь отправляется и сюда — уровень
+  // ризонинга из настроек должен доходить до локального Strata (иначе
+  // настройка для reduce фактически не работала). Если сервер ответит 400 с
+  // 'reasoning' в теле ошибки — ядро повторит запрос без reasoning (см. выше).
   if (provider === 'openai') {
-    return openAIChatStream({ withReasoning: false, includeUsage: false, ...rest, label: 'Локальный сервер' }, onChunk);
+    return openAIChatStream({ withReasoning: true, includeUsage: false, ...rest, label: 'Локальный сервер' }, onChunk);
   }
   throw new ProviderError(`Неизвестный провайдер: ${provider}`);
 }
