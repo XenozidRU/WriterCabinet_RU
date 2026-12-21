@@ -1,7 +1,7 @@
 {
   "name": "kabir-cabinet",
   "productName": "Кабинет Кабира",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "«Кабинет Кабира» — локальное десктоп-приложение для написания книг с ИИ-помощью (этап 0: каркас)",
   "main": "src/main/main.js",
   "private": true,

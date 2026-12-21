@@ -19,6 +19,13 @@ import { ConfirmDialog, dialogError } from '../components/structure/StructureDia
 export const THEME_EVENT = 'kabir:theme';
 const THEME_KEY = 'kabir.theme';
 
+// Маска имени плейсхолдера промпта — ЗЕРКАЛО PLACEHOLDER_NAME_RE в
+// src/main/prompts.js: имя плейсхолдера — слово из букв/цифр/пробелов/дефисов.
+// Фрагменты, не похожие на имя (примеры JSON в тексте промпта: {"name": ...}),
+// плейсхолдерами не считаются — тот же фильтр должен стоять в UI-валидаторе
+// ниже (иначе красные ошибки на шаблонах с JSON-примерами). Держать в синхроне.
+const PLACEHOLDER_NAME_RE = /^[\p{L}\p{N}][\p{L}\p{N} _-]*$/u;
+
 function fmtBytes(n: number): string {
   if (n < 1024) return `${n} Б`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} КБ`;
@@ -527,14 +534,18 @@ export default function SettingsScreen() {
     return order.map((g) => ({ name: g, items: map.get(g)! }));
   }, [prompts]);
 
-  // Валидация черновика (зеркалит проверки main-процесса).
+  // Валидация черновика (зеркалит проверки main-процесса, prompts.js): из
+  // учёта исключаются фрагменты, не похожие на имя плейсхолдера (JSON-примеры).
   const unknownPlaceholders = useMemo(() => {
     if (!selected) return [];
     const allowed = new Set(selected.placeholders);
     const re = /\{([^{}\n]+)\}/g;
     const out = new Set<string>();
     let m;
-    while ((m = re.exec(draft)) !== null) if (!allowed.has(m[1])) out.add(m[1]);
+    while ((m = re.exec(draft)) !== null) {
+      if (!PLACEHOLDER_NAME_RE.test(m[1])) continue;
+      if (!allowed.has(m[1])) out.add(m[1]);
+    }
     return [...out];
   }, [draft, selected]);
 
