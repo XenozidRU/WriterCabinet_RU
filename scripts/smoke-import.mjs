@@ -197,6 +197,12 @@ const mockState = {
   // WP-E (тест фолбэка слияния): провалить N запросов слияния (включая повторы)
   // мусорным ответом — импорт должен выжить за счёт деления группы пополам.
   failReduceCount: 0,
+  // WP-E.1 (фолбэк слияния при ошибке провайдера): разорвать соединение
+  // посреди стрима у N запросов слияния (провайдер «упал», инцидент 21.12).
+  failReduceThrowsCount: 0,
+  // WP-E.1 (устойчивость контроля полноты): разорвать соединение у N запросов
+  // проверки — группа пропускается, шаг 2 не падает.
+  failCheckThrowsCount: 0,
   lastReduceOptions: null, // options последнего запроса слияния (num_predict)
   lastMapOptions: null, // options последнего map-запроса (должно быть без num_predict)
   lastSceneAnswer: null,
@@ -269,6 +275,31 @@ const server = http.createServer((req, res) => {
           mockState.badResponses++;
           write({ message: { role: 'assistant', content: 'Не JSON, а просто текст.' }, done: false });
           return finish();
+        }
+      }
+
+      // WP-E.1 (ошибка провайдера при слиянии): заголовки и один чанк отправлены,
+      // затем сокет разорван посреди стрима — движок «умер» (инцидент 21.12:
+      // зависание и обрыв Strata). Ошибка обязана считаться фолбэком неудачной
+      // попыткой (деление пополам / последний рубеж), а не ронять шаг 2.
+      if (mockState.failReduceThrowsCount > 0) {
+        const allTextThrow = messages.map((m) => String(m.content || '')).join('\n');
+        if (allTextThrow.includes('== Результаты анализа фрагментов ==')) {
+          mockState.failReduceThrowsCount--;
+          write({ message: { role: 'assistant', content: 'Начало ответа' }, done: false });
+          res.destroy(); // разрыв посреди стрима — исключение провайдера
+          return;
+        }
+      }
+      // WP-E.1 (ошибка провайдера при проверке полноты): сокет разорван —
+      // проверка группы должна быть пропущена, шаг 2 завершиться.
+      if (mockState.failCheckThrowsCount > 0) {
+        const allTextCheckThrow = messages.map((m) => String(m.content || '')).join('\n');
+        if (allTextCheckThrow.includes('== Черновик ==')) {
+          mockState.failCheckThrowsCount--;
+          write({ message: { role: 'assistant', content: 'Начало ответа' }, done: false });
+          res.destroy();
+          return;
         }
       }
 
@@ -887,6 +918,61 @@ try {
   mockState.bigChunkRepeats = null;
   mockState.failReduceCount = 0;
 
+  // Сценарий D1 (WP-E.1): ошибка провайдера при слиянии — сокет разорван
+  // посреди стрима (инцидент 21.12: зависший движок Strata). Ошибка считается
+  // фолбэком неудачной попыткой: группа делится пополам. Успешные reduce-вызовы:
+  // сжатия половин (2) + слияние половин (1) + финальное (1) = 4 — как в C.
+  const bookGr4 = library.createBook({ title: 'Импорт — сбой провайдера при слиянии', seriesId: null });
+  const gr4Path = path.join(tmpDir, 'book-gr4.txt');
+  fs.writeFileSync(gr4Path, grText, 'utf8');
+  imp.importText(bookGr4.id, gr4Path);
+  mockState.bigChunkRepeats = 17;
+  mockState.failReduceThrowsCount = 1;
+  const gr4CallsBefore = mockState.reduceCalls;
+  const summaryGr4 = await imp.analyzeBook(bookGr4.id);
+  check('сбой провайдера: импорт завершился (черновик готов)', !!summaryGr4 && !!imp.getDraft(bookGr4.id));
+  check(
+    'сбой провайдера: половины + слияние половин + финальное = 4 вызова reduce',
+    mockState.reduceCalls - gr4CallsBefore === 4,
+    `вызовов: ${mockState.reduceCalls - gr4CallsBefore}`
+  );
+  const diagRawGr4 = dbh.prepare('SELECT value FROM meta WHERE key = ?').get(`import.diag.${bookGr4.id}`);
+  check(
+    'сбой провайдера: ошибка вызова и деление пополам в диагностике',
+    !!diagRawGr4 && /вызов слияния не удался/.test(diagRawGr4.value) && /делю пополам/.test(diagRawGr4.value)
+  );
+  mockState.bigChunkRepeats = null;
+  mockState.failReduceThrowsCount = 0;
+
+  // Сценарий D2 (WP-E.1): провайдер «мёртв» для всех вызовов слияния — срабатывает
+  // последний рубеж: импорт завершается сырыми результатами map-фазы. Разорванные
+  // запросы не засчитываются (reduceCalls не растёт — мок ловит их до диспетча).
+  const bookGr5 = library.createBook({ title: 'Импорт — провайдер мёртв весь reduce', seriesId: null });
+  const gr5Path = path.join(tmpDir, 'book-gr5.txt');
+  fs.writeFileSync(gr5Path, grText, 'utf8');
+  imp.importText(bookGr5.id, gr5Path);
+  mockState.bigChunkRepeats = 17;
+  mockState.failReduceThrowsCount = 99;
+  const gr5CallsBefore = mockState.reduceCalls;
+  const summaryGr5 = await imp.analyzeBook(bookGr5.id);
+  check('провайдер мёртв: импорт завершился (черновик готов)', !!summaryGr5 && !!imp.getDraft(bookGr5.id));
+  check(
+    'провайдер мёртв: ни один вызов слияния не засчитан',
+    mockState.reduceCalls - gr5CallsBefore === 0,
+    `вызовов: ${mockState.reduceCalls - gr5CallsBefore}`
+  );
+  const diagRawGr5 = dbh.prepare('SELECT value FROM meta WHERE key = ?').get(`import.diag.${bookGr5.id}`);
+  check('провайдер мёртв: последний рубеж в диагностике', !!diagRawGr5 && /последний рубеж/.test(diagRawGr5.value));
+  let charsGr5 = [];
+  try {
+    charsGr5 = imp.getDraft(bookGr5.id).characters || [];
+  } catch {
+    /* черновик отсутствует или не разобран */
+  }
+  check('провайдер мёртв: черновик — персонажи первого результата map', charsGr5.length === 60, `персонажей: ${charsGr5.length}`);
+  mockState.bigChunkRepeats = null;
+  mockState.failReduceThrowsCount = 0;
+
   // ==========================================================================
   // 4d. WP-D: контроль полноты (сверка черновика с сырыми результатами)
   // ==========================================================================
@@ -921,6 +1007,32 @@ try {
     /* отчёта нет */
   }
   check('полнота: отчёт сохранён в meta (import.completeness)', !!repBig && repBig.batches === 1 && repBig.supplemented === false && !!repBig.at, JSON.stringify(repBig));
+
+  // Сценарий E (WP-E.1): ошибка провайдера при проверке полноты — сокет разорван
+  // посреди стрима. Группа пропускается, шаг 2 завершается готовым черновиком;
+  // событие пропуска — в diag-журнале, batches=0.
+  const ePara = 'Абзац текста для теста сбоя проверки. '.repeat(170);
+  const eParts = [];
+  for (let n = 1; n <= 25; n++) eParts.push(`Глава ${n}. Свидание`, '', ePara, '');
+  const eText = eParts.join('\n');
+  check('сбой проверки: фикстура больше 150 КЗ', eText.length > imp.COMPLETENESS_MIN_CHARS, `${eText.length}`);
+  const ePath = path.join(tmpDir, 'book-ckfail.txt');
+  fs.writeFileSync(ePath, eText, 'utf8');
+  const bookCkFail = library.createBook({ title: 'Импорт — сбой проверки полноты', seriesId: null });
+  imp.importText(bookCkFail.id, ePath);
+  const ckCallsBeforeE = mockState.checkCalls;
+  mockState.failCheckThrowsCount = 1;
+  const summaryE = await imp.analyzeBook(bookCkFail.id);
+  check('сбой проверки: шаг 2 завершился (черновик готов)', !!summaryE && !!imp.getDraft(bookCkFail.id));
+  check(
+    'сбой проверки: batches=0 — группа пропущена',
+    !!summaryE.completeness && summaryE.completeness.batches === 0 && summaryE.completeness.supplemented === false,
+    JSON.stringify(summaryE.completeness)
+  );
+  check('сбой проверки: упавшая проверка не засчитана', mockState.checkCalls - ckCallsBeforeE === 0, `вызовов: ${mockState.checkCalls - ckCallsBeforeE}`);
+  const diagRawE = dbh.prepare('SELECT value FROM meta WHERE key = ?').get(`import.diag.${bookCkFail.id}`);
+  check('сбой проверки: событие пропуска в диагностике', !!diagRawE && /проверка группы не удалась/.test(diagRawE.value));
+  mockState.failCheckThrowsCount = 0;
 
   // Малая книга без opts — проверка по умолчанию НЕ выполняется.
   const bookSm = library.createBook({ title: 'Импорт — полнота: малая книга', seriesId: null });

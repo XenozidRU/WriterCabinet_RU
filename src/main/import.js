@@ -785,6 +785,10 @@ function draftSummary(draft) {
  * пополам и половины сливаются рекурсивно, затем половины объединяются одним
  * вызовом. Последний рубеж — оставить первый результат группы: импорт не должен
  * умирать из-за одного неразобранного ответа. События фолбэка — в diag-журнал.
+ * WP-E.1: ошибка вызова провайдера (зависание движка, обрыв соединения, 5xx)
+ * приравнивается к неразобранному ответу — иначе одно исключение убивало весь
+ * шаг (инцидент 21.12: движок Strata завис на 3,6 часа, сервер его убил, а
+ * исключение прошло насквозь через фолбэк). Отмена пользователем не глотается.
  * @param {string} bid идентификатор книги
  * @param {{ signal: AbortSignal }} ctrl контроль отмены
  * @param {object} streamOpts параметры вызова модели
@@ -805,7 +809,22 @@ async function mergeGroupWithFallback(bid, ctrl, streamOpts, logIt, group, onBad
       onBad
     );
   };
-  const raw = await mergeCall(group);
+  // WP-E.1: попытка слияния с перехватом ошибок провайдера — неудачная попытка
+  // ведёт себя как неразобранный JSON (делёем пополам / последний рубеж).
+  const attempt = async (items) => {
+    try {
+      return await mergeCall(items);
+    } catch (e) {
+      if (ctrl.signal.aborted) throw e; // отмена пользователя — не сбой слияния
+      logDiag(
+        bid,
+        'reduce-fallback',
+        `вызов слияния не удался (${String((e && e.message) || e).slice(0, 300)}) — считаю неудачной попыткой`
+      );
+      return null;
+    }
+  };
+  const raw = await attempt(group);
   if (raw) return normalizeAnalysis(raw);
   if (group.length > 1 && depth < 3) {
     logDiag(bid, 'reduce-fallback', `группа из ${group.length} результатов не слилась — делю пополам (уровень ${depth + 1})`);
@@ -814,7 +833,7 @@ async function mergeGroupWithFallback(bid, ctrl, streamOpts, logIt, group, onBad
     if (ctrl.signal.aborted) throw abortError();
     const right = await mergeGroupWithFallback(bid, ctrl, streamOpts, logIt, group.slice(mid), onBad, depth + 1);
     if (ctrl.signal.aborted) throw abortError();
-    const raw2 = await mergeCall([left, right]);
+    const raw2 = await attempt([left, right]);
     if (raw2) return normalizeAnalysis(raw2);
     logDiag(bid, 'reduce-fallback', 'слияние половин не разобралось — оставляю левую половину');
     return left;
@@ -888,8 +907,10 @@ async function reduceResults(bid, ctrl, streamOpts, logIt, results, onBad) {
 /**
  * WP-D: контроль полноты. Сырые результаты map-фазы пакуются в группы
  * ≤ REDUCE_MAX_JSON; каждая группа сверяется с черновиком отдельным вызовом
- * (промпт import_completeness_check). Возвращает число групп и найденные
- * дополнения (normalized-объекты; пустые отбрасываются).
+ * (промпт import_completeness_check). Возвращает число проверенных групп и
+ * найденные дополнения (normalized-объекты; пустые отбрасываются).
+ * WP-E.1: сбойная проверка (неразобранный ответ или ошибка провайдера) не роняет
+ * шаг — черновик уже готов; группа пропускается, событие — в diag-журнал.
  */
 async function runCompleteness(bid, ctrl, streamOpts, logIt, draft, results, onBad) {
   const groups = packIntoGroups(results, REDUCE_MAX_JSON);
@@ -901,14 +922,29 @@ async function runCompleteness(bid, ctrl, streamOpts, logIt, draft, results, onB
       'черновик': JSON.stringify(draft),
       'результаты': JSON.stringify(group)
     });
-    const raw = await chatJsonOnce(
-      { ...streamOpts, maxTokens: REDUCE_MAX_TOKENS },
-      task,
-      RETRY_HINT_ANALYSIS,
-      logIt,
-      onBad
-    );
-    if (!raw) throw new Error('Модель не вернула проверку полноты — попробуй ещё раз');
+    // WP-E.1: ошибка вызова (зависание движка, обрыв) — как неразобранный ответ:
+    // пропускаем группу, импорт продолжается с готовым черновиком.
+    let raw = null;
+    try {
+      raw = await chatJsonOnce(
+        { ...streamOpts, maxTokens: REDUCE_MAX_TOKENS },
+        task,
+        RETRY_HINT_ANALYSIS,
+        logIt,
+        onBad
+      );
+    } catch (e) {
+      if (ctrl.signal.aborted) throw e; // отмена пользователя — не сбой проверки
+      logDiag(
+        bid,
+        'check-fallback',
+        `проверка группы не удалась (${String((e && e.message) || e).slice(0, 300)}) — пропускаю группу`
+      );
+    }
+    if (!raw) {
+      logDiag(bid, 'check-fallback', 'модель не вернула разборчивую проверку полноты — пропускаю группу');
+      continue;
+    }
     done++;
     sendToWindow('import:progress', {
       bookId: bid,
@@ -925,7 +961,7 @@ async function runCompleteness(bid, ctrl, streamOpts, logIt, draft, results, onB
       CONCEPT_FIELDS.some((f) => String(supp.concept[f] || '').trim());
     if (hasContent) supplements.push(supp);
   }
-  return { batches: groups.length, supplements };
+  return { batches: done, supplements };
 }
 
 /** WP-D: контроль полноты включён? opts.completeness приоритетнее дефолта. */
@@ -1033,13 +1069,25 @@ async function runStep2(bid, ctrl, units, opts = {}) {
         const task = promptsRepo.render('import_concept_reduce', {
           результаты: JSON.stringify([draft, ...supplements])
         });
-        const raw = await chatJsonOnce(
-          { ...streamOpts, maxTokens: REDUCE_MAX_TOKENS },
-          task,
-          RETRY_HINT_ANALYSIS,
-          logIt,
-          (r) => logDiag(bid, 'reduce', r)
-        );
+        // WP-E.1: ошибка провайдера при слиянии дополнений — как неразобранный
+        // ответ: черновик остаётся как есть, импорт не падает.
+        let raw = null;
+        try {
+          raw = await chatJsonOnce(
+            { ...streamOpts, maxTokens: REDUCE_MAX_TOKENS },
+            task,
+            RETRY_HINT_ANALYSIS,
+            logIt,
+            (r) => logDiag(bid, 'reduce', r)
+          );
+        } catch (e) {
+          if (ctrl.signal.aborted) throw e; // отмена пользователя — не сбой слияния
+          logDiag(
+            bid,
+            'reduce-fallback',
+            `слияние дополнений не удалось (${String((e && e.message) || e).slice(0, 300)}) — черновик оставлен без дополнений`
+          );
+        }
         if (raw) {
           draft = normalizeAnalysis(raw);
         } else {

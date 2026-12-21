@@ -101,6 +101,34 @@ const server = http.createServer((req, res) => {
       if (json.stream === false) {
         return sendJson(200, { choices: [{ message: { role: 'assistant', content: 'pong' } }] });
       }
+      // WP-E.1 (idle-таймаут): движок затих — заголовки и один чанк отправлены,
+      // затем сервер молчит, сокет открыт (именно так вёл себя зависший движок
+      // Strata 21.12; прежний таймер снимался после заголовков и не спасал).
+      if (json.model === 'stall-model') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Первый чанк' } }] })}\n\n`);
+        res.on('close', () => {}); // клиент прервал запрос — этим тестом и является
+        return; // ответ не завершается — сервер «молчит»
+      }
+      // WP-E.1 (сброс idle-таймера): чанки приходят каждые 120 мс — таймер должен
+      // обнуляться на каждом чанке, запрос обязан завершиться (ложного таймаута нет).
+      if (json.model === 'trickle-model') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        const deltas = ['Раз ', 'два ', 'три ', 'четыре'];
+        let i = 0;
+        const timer = setInterval(() => {
+          if (i < deltas.length) {
+            res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: deltas[i] } }] })}\n\n`);
+            i++;
+          } else {
+            clearInterval(timer);
+            res.write('data: [DONE]\n\n');
+            res.end();
+          }
+        }, 120);
+        res.on('close', () => { if (!res.writableEnded) clearInterval(timer); });
+        return;
+      }
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
       const deltas = ['Локально ', 'тоже ', 'ответило'];
       let i = 0;
@@ -269,6 +297,40 @@ try {
     deadErr = String(e.message);
   }
   check('openai: недоступный сервер — понятная ошибка', /недоступен/.test(deadErr), deadErr);
+
+  // ==========================================================================
+  // WP-E.1: idle-таймаут стрима — затихший движок убивается, живой (но медленный)
+  // стрим не обрывается ложно.
+  // ==========================================================================
+  log('openai: idle-таймаут (затихший и медленный стримы)');
+  let stallErr = '';
+  let stallMs = 0;
+  const stallT0 = Date.now();
+  try {
+    await providers.chatStream(
+      { provider: 'openai', baseUrl: `${mockUrl}/v1`, apiKey: MOCK_KEY, model: 'stall-model', messages: [{ role: 'user', content: 'x' }], idleTimeoutMs: 250 },
+      () => {}
+    );
+  } catch (e) {
+    stallErr = String(e.message);
+  }
+  stallMs = Date.now() - stallT0;
+  check('openai: затихший движок — запрос прерван с «Таймаут»', /таймаут/i.test(stallErr), stallErr);
+  check('openai: idle-таймаут срабатывает быстро (< 3 с)', stallMs > 0 && stallMs < 3000, `${stallMs} мс`);
+
+  const trickleChunks = [];
+  let trickleOk = false;
+  let trickleErr = '';
+  try {
+    const r = await providers.chatStream(
+      { provider: 'openai', baseUrl: `${mockUrl}/v1`, apiKey: MOCK_KEY, model: 'trickle-model', messages: [{ role: 'user', content: 'x' }], idleTimeoutMs: 300 },
+      (d) => trickleChunks.push(d)
+    );
+    trickleOk = r.content === 'Раз два три четыре' && trickleChunks.length === 4;
+  } catch (e) {
+    trickleErr = String(e.message);
+  }
+  check('openai: медленный стрим (чанки каждые 120 мс) завершается без ложного таймаута', trickleOk, trickleErr || 'контент/чанки не совпали');
 
   // ==========================================================================
   // 3. Обратная совместимость (обёртки OpenRouter не сломаны)

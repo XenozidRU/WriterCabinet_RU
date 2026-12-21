@@ -46,14 +46,27 @@ async function readErrorBody(res) {
   }
 }
 
-function withTimeout(signal, ms) {
+/**
+ * Таймаут запроса. WP-E.1: возвращается reset() — сбрасываемый «idle»-таймер:
+ * у стримов его обнуляют при каждом полученном чанке, поэтому долгая генерация
+ * не обрывается, а затихший движок убивается через ms молчания (инцидент 21.12:
+ * движок Strata завис на 3,6 часа — прежний таймер снимался сразу после
+ * заголовков, и на чтение тела не действовал вовсе). message — причина abort;
+ * для connectionError важно слово «Таймаут» в тексте.
+ */
+function withTimeout(signal, ms, message) {
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(new Error('Таймаут запроса')), ms);
+  const msg = String(message || 'Таймаут запроса');
+  let timer = setTimeout(() => ctrl.abort(new Error(msg)), ms);
+  const reset = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => ctrl.abort(new Error(msg)), ms);
+  };
   if (signal) {
     if (signal.aborted) ctrl.abort(signal.reason);
     else signal.addEventListener('abort', () => ctrl.abort(signal.reason), { once: true });
   }
-  return { signal: ctrl.signal, done: () => clearTimeout(timer) };
+  return { signal: ctrl.signal, done: () => clearTimeout(timer), reset };
 }
 
 // ----------------------------------------------------------------------------
@@ -234,7 +247,7 @@ async function openRouterEmbed(opts) {
  * Используется и для OpenRouter (атрибуция, usage, reasoning), и для любых
  * локальных/внешних серверов (провайдер 'openai').
  * @param {object} o {baseUrl, apiKey?, model, messages, temperature?, reasoningLevel?, signal?,
- *                    label?, attribution?, includeUsage?, withReasoning?}
+ *                    label?, attribution?, includeUsage?, withReasoning?, idleTimeoutMs?}
  * @param {(delta: string) => void} onChunk
  * @returns {Promise<{content: string, promptTokens: number|null, completionTokens: number|null}>}
  */
@@ -248,6 +261,7 @@ async function openAIChatStream(opts, onChunk) {
     reasoningLevel,
     signal,
     maxTokens = null,      // жёсткий лимит длины ответа (токены) — WP-C
+    idleTimeoutMs = null,  // порог молчания стрима (мс); по умолчанию 600 с — WP-E.1
     label = 'Сервер',
     attribution = false,   // заголовки OpenRouter (HTTP-Referer, X-Title)
     includeUsage = false,  // тело usage: {include: true} (OpenRouter)
@@ -261,9 +275,16 @@ async function openAIChatStream(opts, onChunk) {
   if (includeUsage) body.usage = { include: true };
   if (withReasoning && reasoningLevel && reasoningLevel !== 'medium') body.reasoning = { effort: reasoningLevel };
 
+  // WP-E.1: таймер покрывает ВЕСЬ запрос (fetch + чтение тела) и является
+  // «idle»-таймером: обнуляется при каждом полученном чанке. Раньше он снимался
+  // сразу после заголовков (.finally(t.done)), и на чтение тела таймаута не было
+  // вовсе — зависший движок останавливал импорт на 3,6 часа (инцидент 21.12),
+  // пока сервер сам не убивал движок. 600 с — как у Ollama: локальная генерация
+  // на больших книгах может быть долгой (WP-C), но пауза между чанками больше
+  // порога означает, что движок молчит.
+  const idleMs = typeof idleTimeoutMs === 'number' && idleTimeoutMs > 0 ? idleTimeoutMs : 600000;
+  const t = withTimeout(signal, idleMs, `Таймаут запроса: сервер молчит ${Math.round(idleMs / 1000)} с — запрос прерван`);
   const doFetch = (b) => {
-    // 600 с — как у Ollama: локальная генерация на больших книгах может быть долгой (WP-C).
-    const t = withTimeout(signal, 600000);
     const headers = { 'Content-Type': 'application/json' };
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
     if (attribution) {
@@ -277,76 +298,80 @@ async function openAIChatStream(opts, onChunk) {
       headers,
       body: JSON.stringify(b),
       signal: t.signal
-    }).finally(t.done);
+    });
   };
-
-  let res;
-  try {
-    res = await doFetch(body);
-  } catch (e) {
-    throw connectionError(label, e);
-  }
-  // Некоторые модели не принимают reasoning — повторяем без него.
-  if (!res.ok && res.status === 400 && body.reasoning) {
-    const errBody = await readErrorBody(res);
-    if (/reasoning/i.test(errBody)) {
-      delete body.reasoning;
-      res = await doFetch(body);
-    }
-  }
-  if (!res.ok) {
-    const errBody = await readErrorBody(res);
-    let msg;
-    if (res.status === 401) {
-      msg = attribution
-        ? 'Ключ OpenRouter недействителен — проверьте его в настройках подключения'
-        : `${label}: ключ не принят сервером (401) — проверьте настройки подключения`;
-    } else if (res.status === 402 && attribution) {
-      msg = 'Недостаточно средств на балансе OpenRouter';
-    } else if (res.status === 429) {
-      msg = attribution
-        ? 'Слишком много запросов к OpenRouter — повторите позже'
-        : `${label}: слишком много запросов (429) — повторите позже`;
-    } else {
-      msg = `${label}: ошибка ${res.status}`;
-    }
-    throw new ProviderError(msg, { status: res.status, body: errBody });
-  }
 
   let content = '';
   let promptTokens = null;
   let completionTokens = null;
   let buffer = '';
   const decoder = new TextDecoder();
-
-  for await (const chunk of res.body) {
-    buffer += decoder.decode(chunk, { stream: true });
-    let nl;
-    while ((nl = buffer.indexOf('\n')) >= 0) {
-      const line = buffer.slice(0, nl).trim();
-      buffer = buffer.slice(nl + 1);
-      if (!line.startsWith('data:')) continue;
-      const data = line.slice(5).trim();
-      if (data === '[DONE]') continue;
-      let j;
-      try {
-        j = JSON.parse(data);
-      } catch {
-        continue;
-      }
-      if (j.error) throw new ProviderError(j.error.message || `${label}: ошибка`, { body: JSON.stringify(j.error) });
-      const delta = j.choices?.[0]?.delta?.content;
-      if (delta) {
-        content += delta;
-        onChunk(delta);
-      }
-      if (j.usage) {
-        promptTokens = j.usage.prompt_tokens ?? promptTokens;
-        completionTokens = j.usage.completion_tokens ?? completionTokens;
+  try {
+    let res;
+    try {
+      res = await doFetch(body);
+    } catch (e) {
+      throw connectionError(label, e);
+    }
+    // Некоторые модели не принимают reasoning — повторяем без него.
+    if (!res.ok && res.status === 400 && body.reasoning) {
+      const errBody = await readErrorBody(res);
+      if (/reasoning/i.test(errBody)) {
+        delete body.reasoning;
+        res = await doFetch(body);
       }
     }
+    if (!res.ok) {
+      const errBody = await readErrorBody(res);
+      let msg;
+      if (res.status === 401) {
+        msg = attribution
+          ? 'Ключ OpenRouter недействителен — проверьте его в настройках подключения'
+          : `${label}: ключ не принят сервером (401) — проверьте настройки подключения`;
+      } else if (res.status === 402 && attribution) {
+        msg = 'Недостаточно средств на балансе OpenRouter';
+      } else if (res.status === 429) {
+        msg = attribution
+          ? 'Слишком много запросов к OpenRouter — повторите позже'
+          : `${label}: слишком много запросов (429) — повторите позже`;
+      } else {
+        msg = `${label}: ошибка ${res.status}`;
+      }
+      throw new ProviderError(msg, { status: res.status, body: errBody });
+    }
+
+    for await (const chunk of res.body) {
+      t.reset(); // WP-E.1: движок жив — байты приходят, idle-таймер обнуляется
+      buffer += decoder.decode(chunk, { stream: true });
+      let nl;
+      while ((nl = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (!line.startsWith('data:')) continue;
+        const data = line.slice(5).trim();
+        if (data === '[DONE]') continue;
+        let j;
+        try {
+          j = JSON.parse(data);
+        } catch {
+          continue;
+        }
+        if (j.error) throw new ProviderError(j.error.message || `${label}: ошибка`, { body: JSON.stringify(j.error) });
+        const delta = j.choices?.[0]?.delta?.content;
+        if (delta) {
+          content += delta;
+          onChunk(delta);
+        }
+        if (j.usage) {
+          promptTokens = j.usage.prompt_tokens ?? promptTokens;
+          completionTokens = j.usage.completion_tokens ?? completionTokens;
+        }
+      }
+    }
+    return { content, promptTokens, completionTokens };
+  } finally {
+    t.done();
   }
-  return { content, promptTokens, completionTokens };
 }
 
 /**
@@ -440,47 +465,50 @@ async function ollamaEmbed({ baseUrl, model, texts, signal } = {}) {
  * @param {object} o {baseUrl?, model, messages, options?, signal?}
  * @param {(delta: string) => void} onChunk
  */
-async function ollamaChatStream({ baseUrl, model, messages, options, maxTokens, signal }, onChunk) {
-  const t = withTimeout(signal, 600000); // локальная генерация может быть долгой
+async function ollamaChatStream({ baseUrl, model, messages, options, maxTokens, signal, idleTimeoutMs }, onChunk) {
+  // Локальная генерация может быть долгой (WP-C). WP-E.1: таймер «idle» — покрывает
+  // весь запрос и обнуляется при каждом чанке; затихший сервер убивается через
+  // idleMs молчания (раньше он снимался после заголовков и на чтение тела не действовал).
+  const idleMs = typeof idleTimeoutMs === 'number' && idleTimeoutMs > 0 ? idleTimeoutMs : 600000;
+  const t = withTimeout(signal, idleMs, `Таймаут запроса: сервер молчит ${Math.round(idleMs / 1000)} с — запрос прерван`);
   // Жёсткий лимит длины ответа (WP-C): max_tokens → num_predict Ollama.
   const ollamaOptions = { ...(options || {}) };
   if (typeof maxTokens === 'number' && maxTokens > 0 && !ollamaOptions.num_predict) {
     ollamaOptions.num_predict = maxTokens;
   }
-  let res;
-  try {
-    res = await fetch(`${ollamaBase(baseUrl)}/api/chat`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        model,
-        messages,
-        stream: true,
-        ...(Object.keys(ollamaOptions).length > 0 ? { options: ollamaOptions } : {})
-      }),
-      signal: t.signal
-    });
-  } catch (e) {
-    t.done();
-    // Отмена пользователем или таймаут — не «провайдер недоступен», пробрасываем как есть.
-    if (t.signal.aborted) throw e;
-    throw new ProviderError('Ollama недоступна — проверьте, что сервер запущен (ollama serve)');
-  }
-  if (!res.ok) {
-    t.done();
-    const body = await readErrorBody(res);
-    let msg = `Ollama: ошибка ${res.status}`;
-    if (/model.*not found/i.test(body)) msg = `Модель «${model}» не найдена в Ollama — выполните: ollama pull ${model}`;
-    throw new ProviderError(msg, { status: res.status, body });
-  }
-
   let content = '';
   let promptTokens = null;
   let completionTokens = null;
   let buffer = '';
   const decoder = new TextDecoder();
   try {
+    let res;
+    try {
+      res = await fetch(`${ollamaBase(baseUrl)}/api/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model,
+          messages,
+          stream: true,
+          ...(Object.keys(ollamaOptions).length > 0 ? { options: ollamaOptions } : {})
+        }),
+        signal: t.signal
+      });
+    } catch (e) {
+      // Отмена пользователем или таймаут — не «провайдер недоступен», пробрасываем как есть.
+      if (t.signal.aborted) throw e;
+      throw new ProviderError('Ollama недоступна — проверьте, что сервер запущен (ollama serve)');
+    }
+    if (!res.ok) {
+      const body = await readErrorBody(res);
+      let msg = `Ollama: ошибка ${res.status}`;
+      if (/model.*not found/i.test(body)) msg = `Модель «${model}» не найдена в Ollama — выполните: ollama pull ${model}`;
+      throw new ProviderError(msg, { status: res.status, body });
+    }
+
     for await (const chunk of res.body) {
+      t.reset(); // WP-E.1: сервер жив — байты приходят
       buffer += decoder.decode(chunk, { stream: true });
       let nl;
       while ((nl = buffer.indexOf('\n')) >= 0) {
@@ -505,10 +533,10 @@ async function ollamaChatStream({ baseUrl, model, messages, options, maxTokens, 
         }
       }
     }
+    return { content, promptTokens, completionTokens };
   } finally {
     t.done();
   }
-  return { content, promptTokens, completionTokens };
 }
 
 // ----------------------------------------------------------------------------
