@@ -168,7 +168,7 @@ try {
   // ==========================================================================
   log('промпты: реестр и рендер');
   const all = prompts.list();
-  check('промпты: в реестре 20 шаблонов', all.length === 20, `получено ${all.length}`);
+  check('промпты: в реестре 21 шаблон', all.length === 21, `получено ${all.length}`);
   check(
     'промпты: у каждого есть поля и changed=false',
     all.every(
@@ -195,8 +195,10 @@ try {
     all.filter((p) => p.key.startsWith('import_')).every((p) => p.group === 'Импорт книги'));
   check('промпты: ключи арт-студии WP12 присутствуют',
     ['cover_task', 'cover_improve_task'].every((k) => all.some((p) => p.key === k)));
+  check('промпты: ключ перевода image_translate присутствует (22.12.2026)',
+    all.some((p) => p.key === 'image_translate'));
   check('промпты: группа «Арт-студия» у промптов WP12',
-    all.filter((p) => ['cover_task', 'cover_improve_task'].includes(p.key)).every((p) => p.group === 'Арт-студия'));
+    all.filter((p) => ['cover_task', 'cover_improve_task', 'image_translate'].includes(p.key)).every((p) => p.group === 'Арт-студия'));
   check('промпты: ключ нарезки озвучки WP17 присутствует',
     all.some((p) => p.key === 'narration_tag'));
   check('промпты: группа «Озвучка» у промпта WP17',

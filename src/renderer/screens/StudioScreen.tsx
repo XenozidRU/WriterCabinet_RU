@@ -572,7 +572,8 @@ export default function StudioScreen({
             </label>
             {imageSource === 'local' ? (
               <p className="field__hint">
-                Локальная генерация (ComfyUI){' '}
+                Локальная генерация (ComfyUI): описание автоматически переводится на английский —
+                модель FLUX понимает только его.{' '}
                 {onOpenModels && (
                   <button type="button" className="btn btn--small btn--ghost" onClick={onOpenModels}>
                     (настройки на экране «Модели»)

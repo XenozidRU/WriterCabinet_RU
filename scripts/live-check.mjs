@@ -13,7 +13,11 @@
 //   node scripts/live-check.mjs images  — RouterAI (генерация изображений)
 //   node scripts/live-check.mjs tts     — RouterAI (синтез речи, WP15)
 //   node scripts/live-check.mjs comfyui — локальная генерация (ComfyUI +
-//                                          FLUX.1-schnell GGUF, 22.12.2026)
+//                                          FLUX.1-schnell GGUF, 22.12.2026;
+//                                          с LIVE_STRATA_KEY — полный путь
+//                                          «русское описание → перевод →
+//                                          ComfyUI», без ключа — английский
+//                                          промпт)
 //   node scripts/live-check.mjs         — все (по умолчанию)
 //
 // Ключи берутся из переменных окружения, никогда не сохраняются и не печатаются:
@@ -392,6 +396,13 @@ async function checkComfyui() {
   const settings = mod('ai/settings.js');
   const images = mod('ai/images.js');
 
+  // Перевод описания (22.12.2026): русское описание переводит текстовая модель
+  // (Strata — тот же локальный OpenAI-сервер, что и в режиме chat). Если ключ
+  // Strata не задан — проверка перевода невозможна, генерация проверяется по
+  // английскому промпту (путь ComfyUI без перевода).
+  const strataKey = String(process.env.LIVE_STRATA_KEY || '').trim();
+  const withTranslation = !!strataKey;
+
   // Временная БД и каталог assets — библиотека заказчика не затрагивается.
   const dir = tmpDir('kabir-live-comfyui-');
   dbMod.init(dir);
@@ -400,10 +411,15 @@ async function checkComfyui() {
   images.configure({
     db,
     assets: path.join(dir, 'assets'),
-    secrets: { getSecret: () => null },
+    secrets: { getSecret: (name) => (name === 'openai' && strataKey ? strataKey : null) },
     orBaseUrl: () => 'http://127.0.0.1:1' // облако не должно использоваться
   });
-  settings.save({ image_source: 'local', image_local_url: base, image_local_steps: 4 });
+  settings.save({
+    image_source: 'local',
+    image_local_url: base,
+    image_local_steps: 4,
+    ...(withTranslation ? { provider: 'openai', local_base_url: STRATA_BASE, text_model: STRATA_MODEL } : {})
+  });
 
   // 1. Список установленных на сервере моделей.
   const models = await comfyui.listLocalModels(base);
@@ -413,10 +429,16 @@ async function checkComfyui() {
   if (!(models.ggufInstalled && models.unets.length)) return 1;
 
   // 2. Реальная генерация через фасад приложения (source='local').
+  //    С ключом Strata — русское описание (полный путь: перевод → ComfyUI);
+  //    без ключа — английское описание (проверяется только путь ComfyUI).
+  const prompt = withTranslation
+    ? 'Тестовое изображение: спелое красное яблоко на простом белом столе, мягкий дневной свет'
+    : 'Test image: a ripe red apple on a plain white table, soft daylight';
+  log(`[comfyui] описание: ${withTranslation ? 'русское (с переводом через Strata)' : 'английское (перевод не проверяется — нет LIVE_STRATA_KEY)'}`);
   const t0 = Date.now();
   const out = await images.generateImage({
     source: 'local',
-    prompt: 'Тестовое изображение: спелое красное яблоко на простом белом столе, мягкий дневной свет',
+    prompt,
     ratio: '1:1',
     stylePreset: 'none',
     kind: 'illustration'
@@ -427,6 +449,17 @@ async function checkComfyui() {
   check('файл изображения сохранён', !!out.absPath && fs.existsSync(out.absPath), out.path || '');
   const buf = fs.existsSync(out.absPath) ? fs.readFileSync(out.absPath) : Buffer.alloc(0);
   check('подпись изображения корректна (PNG/JPEG/GIF/WebP)', imageSignatureOk(buf), `${buf.length} байт`);
+
+  // 3a. Перевод: русское описание ушло в ComfyUI в английском виде.
+  if (withTranslation) {
+    check('перевод выполнен (raw.promptEn без кириллицы)',
+      !!(out.raw && out.raw.promptEn) && !/[а-яёА-ЯЁ]/.test(String(out.raw.promptEn)),
+      out.raw && out.raw.promptEn ? String(out.raw.promptEn).slice(0, 80) : 'нет promptEn');
+    const usageTrans = db
+      .prepare("SELECT COUNT(*) AS c FROM ai_usage WHERE subsystem = 'scene_generation' AND ok = 1")
+      .get().c;
+    check('расход перевода записан (scene_generation, ok=1)', usageTrans >= 1, `строк: ${usageTrans}`);
+  }
 
   // 4. Записи в БД: image_asset и расход ai_usage (provider='comfyui', схема v8).
   const row = db.prepare('SELECT * FROM image_asset WHERE id = ?').get(out.imageId);

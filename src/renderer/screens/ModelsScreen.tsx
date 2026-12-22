@@ -1179,6 +1179,13 @@ export default function ModelsScreen() {
               </span>
             </div>
 
+            <span className="field__hint">
+              Модель FLUX понимает только английские описания: описание из арт-студии
+              автоматически переводится на английский текстовой моделью (промпт — «Настройки → ИИ →
+              Промпты», группа «Арт-студия»). Без перевода русское описание даёт вырожденные
+              изображения.
+            </span>
+
             {localCheckError && <p className="status-err">{localCheckError}</p>}
             {localCheckResult && (
               <div className="imgmodel-list">

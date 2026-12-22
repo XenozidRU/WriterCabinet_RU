@@ -25,8 +25,9 @@
 //      14 пресетов, «Сгенерировать»/«Создать обложку», «Текущая обложка»,
 //      «Галерея книги»); экран «Модели»: сегмент «Локально» (Ollama /
 //      OpenAI-совместимый + адрес), секция «Модель изображений»;
-//   8) промпты фазы 2: 20 промптов в реестре (8 новых ключей, включая
-//      import_completeness_check из WP-D), группы «Синхронизация»,
+//   8) промпты фазы 2: 21 промпт в реестре (8 новых ключей, включая
+//      import_completeness_check из WP-D; + narration_tag фазы 3 и
+//      image_translate от 22.12.2026), группы «Синхронизация»,
 //      «Импорт книги», «Арт-студия» видны в «Настройки → ИИ → Промпты»
 //      (критерий 10.1.7).
 // Запуск: npm run check-phase2 — требуется предварительный npm run build
@@ -570,9 +571,10 @@ async function main() {
   const keys = promptList.map((p) => p.key);
   // Критерий фазы 2 — присутствие её ключей (11 фазы 1 + 8 новых, включая
   // import_completeness_check из WP-D «импорт больших книг», 20.12.2026).
-  // Фаза 3 (WP17) добавила narration_tag — всего в реестре 20.
-  check('промпты: ключи фазы 2 в реестре (11 + 8 новых; + narration_tag фазы 3 = 20)',
-    promptList.length === 20 && newKeys.every((k) => keys.includes(k)) && oldKeys.every((k) => keys.includes(k)),
+  // Фаза 3 (WP17) добавила narration_tag; локальная генерация (22.12.2026) —
+  // image_translate (перевод описания для ComfyUI/FLUX) — всего в реестре 21.
+  check('промпты: ключи фазы 2 в реестре (11 + 8 новых; + narration_tag и image_translate = 21)',
+    promptList.length === 21 && newKeys.every((k) => keys.includes(k)) && oldKeys.every((k) => keys.includes(k)),
     `count=${promptList.length}`);
 
   const navSettings = await clickNav('Настройки');

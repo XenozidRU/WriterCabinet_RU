@@ -38,6 +38,13 @@
 // Models), workflow txt2img, ожидание по /history, скачивание по /view.
 // Источник выбирается настройкой image_source ('cloud' | 'local', meta).
 // Обложки серий — WP13, здесь не реализуются.
+//
+// Перевод описания (22.12.2026, замечание заказчика): текстовые энкодеры
+// FLUX (T5-XXL + CLIP-L) обучены только на английских подписях — русское
+// описание для них шум, и модель вырождается в стереотипы обучающих данных
+// (на практике — православные храмы). Поэтому для локального источника
+// промпт автоматически переводится на английский текстовой моделью
+// (промпт реестра image_translate; translatePromptForLocal ниже).
 // ============================================================================
 
 const fs = require('node:fs');
@@ -706,11 +713,16 @@ async function generateImage(opts = {}) {
   if (source === 'local') {
     const cfg = settings.get();
     const baseUrl = comfyui.normBase(cfg.image_local_url) || comfyui.DEFAULT_BASE;
+    // FLUX (T5-XXL + CLIP-L) понимает только английские описания — русский
+    // промпт вырождается в стереотипы обучающих данных; переводим заранее
+    // (22.12.2026, замечание заказчика). В image_asset.prompt по-прежнему
+    // хранится русское описание — автору его читать.
+    const translated = await translatePromptForLocal(finalPrompt, { bookId, signal, requestId });
     let result;
     try {
       result = await comfyui.generateLocalImage({
         baseUrl,
-        promptText: finalPrompt,
+        promptText: translated.text,
         ratio: finalRatio,
         steps: settings.getImageLocalSteps(),
         unetName: settings.getImageLocalModel(),
@@ -766,7 +778,12 @@ async function generateImage(opts = {}) {
       mediaType: saved.mediaType,
       dataUrl: bufferToDataUrl(result.buf, saved.mediaType),
       usage,
-      raw: { promptId: result.promptId, filename: result.filename },
+      raw: {
+        promptId: result.promptId,
+        filename: result.filename,
+        // Английский промпт, который фактически увидела модель (для диагностики).
+        ...(translated.translated ? { promptEn: translated.text } : {})
+      },
       apiPath: 'local',
       model: result.unetName || 'comfyui',
       kind: assetKind,
@@ -907,6 +924,130 @@ async function generateImage(opts = {}) {
       throw e;
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Перевод описания для локальной генерации (ComfyUI/FLUX понимает только EN)
+// ---------------------------------------------------------------------------
+
+/** Есть ли в тексте кириллица? (диапазон ё/Ё — русский алфавит) */
+function hasCyrillic(text) {
+  return /[а-яёА-ЯЁ]/.test(String(text || ''));
+}
+
+/** Очистка ответа текстовой модели: markdown-ограждение, кавычки, пробелы. */
+function cleanTranslation(raw) {
+  let s = String(raw || '').trim();
+  s = s.replace(/^```[a-zA-Z]*\s*/, '').replace(/\s*```\s*$/, '').trim();
+  // Если весь ответ обёрнут в парные кавычки — снимаем крайние.
+  if (
+    (s.startsWith('"') && s.endsWith('"') && s.length > 1) ||
+    (s.startsWith('«') && s.endsWith('»') && s.length > 1)
+  ) {
+    s = s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+/**
+ * Перевод промпта на английский для локальной генерации (ComfyUI/FLUX).
+ *
+ * Текстовые энкодеры FLUX (T5-XXL + CLIP-L) обучены только на английском:
+ * русское описание для них — шум, модель вырождается в стереотипы обучающих
+ * данных (замечание заказчика 22.12.2026 — «православные храмы»). Поэтому
+ * промпт сначала переводит текстовая модель (промпт реестра image_translate,
+ * редактируется в «Настройки → ИИ → Промпты»).
+ *
+ * Поведение:
+ *   • в тексте нет кириллицы — возвращается как есть (запрос не выполняется);
+ *   • перевод не пустой, но содержит кириллицу — одна повторная попытка с
+ *     уточняющим указанием (маленькие модели иногда оставляют слова);
+ *   • ошибка текстового провайдера — русская ошибка с подсказкой (отмена и
+ *     таймаут пробрасываются как есть);
+ *   • расход пишется в ai_usage (subsystem='scene_generation' — как улучшение
+ *     описания обложки; схема БД не меняется).
+ *
+ * @returns {Promise<{text: string, translated: boolean}>}
+ */
+async function translatePromptForLocal(text, { bookId = null, signal = null, requestId = null } = {}) {
+  const src = String(text || '').trim();
+  if (!src) return { text: src, translated: false };
+  if (!hasCyrillic(src)) return { text: src, translated: false };
+  if (requestId) {
+    sendToWindow('images:progress', { requestId, phase: 'translate', text: 'Перевожу описание на английский…' });
+  }
+  let tp;
+  try {
+    tp = resolveTextProvider();
+  } catch (e) {
+    if (isCancellation(e)) throw e;
+    throw new Error(
+      'Для локальной генерации нужно перевести описание на английский (модель FLUX понимает только его), ' +
+        `но текстовая модель недоступна: ${String((e && e.message) || e)}`
+    );
+  }
+  const body = prompts.render('image_translate', { текст: src });
+  const ask = (extra) => {
+    let out = '';
+    return providers
+      .chatStream(
+        {
+          provider: tp.provider,
+          apiKey: tp.apiKey,
+          baseUrl: tp.baseUrl,
+          model: tp.model,
+          messages: [{ role: 'user', content: extra ? `${body}\n\n${extra}` : body }],
+          signal
+        },
+        (delta) => {
+          out += delta;
+        }
+      )
+      .then(() => cleanTranslation(out));
+  };
+  let out = '';
+  try {
+    out = await ask(null);
+    if (out && hasCyrillic(out)) {
+      out = await ask('В ответе остались русские слова — переведи полностью, не оставляй ни одного символа кириллицы.');
+    }
+  } catch (e) {
+    if (isCancellation(e)) throw e;
+    try {
+      settings.logUsage({
+        bookId,
+        subsystem: 'scene_generation',
+        provider: tp.usageProvider,
+        model: tp.model,
+        promptTokens: providers.estimateTokens(body),
+        completionTokens: 0,
+        ok: false
+      });
+    } catch {
+      // журнал не должен ломать основную ошибку
+    }
+    throw new Error(
+      'Не удалось перевести описание для локальной генерации: ' +
+        String((e && e.message) || e) +
+        '. Локальная модель FLUX понимает только английские описания — проверьте текстовую модель ' +
+        'на экране «Модели» или переключитесь на облачный источник изображений.'
+    );
+  }
+  try {
+    settings.logUsage({
+      bookId,
+      subsystem: 'scene_generation',
+      provider: tp.usageProvider,
+      model: tp.model,
+      promptTokens: providers.estimateTokens(body),
+      completionTokens: providers.estimateTokens(out),
+      ok: !!out
+    });
+  } catch {
+    // журнал не должен ломать результат
+  }
+  if (!out) throw new Error('Текстовая модель не вернула перевод описания — попробуйте ещё раз');
+  return { text: out, translated: true };
 }
 
 // ---------------------------------------------------------------------------
@@ -1385,6 +1526,9 @@ module.exports = {
   generateImage,
   studioGenerate,
   improveCoverDescription,
+  // перевод описания для локальной генерации — для тестов и отладки
+  translatePromptForLocal,
+  hasCyrillic,
   // модели и пресеты
   listImageModels,
   setImageModel,

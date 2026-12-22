@@ -20,6 +20,12 @@
 //   • images.js: studioGenerate с источником 'local' — файл в assets/, запись
 //     image_asset, ai_usage provider='comfyui' ok=1; персонаж идёт ТЕКСТОМ
 //     (портрет не используется как референс); ошибка пишется в журнал ok=0;
+//   • перевод описания (22.12.2026 — FLUX понимает только английский): mock
+//     текстового сервера (SSE /v1/chat/completions); в ComfyUI уходит перевод;
+//     в image_asset хранится русское описание; расход перевода в ai_usage;
+//     промпт без кириллицы — без запроса к текстовому серверу; кириллица в
+//     ответе — повторная попытка; ошибка текстового сервера — понятная ошибка
+//     и журнал ok=0; текстовая модель не выбрана — ошибка с подсказкой;
 //   • IPC: каналы images:presets (imageSource/imageLocalUrl) и
 //     images:local-check зарегистрированы и работают.
 // Запуск: npm run smoke-comfyui
@@ -182,6 +188,56 @@ const server = http.createServer((req, res) => {
 });
 
 // ---------------------------------------------------------------------------
+// Мок текстового сервера (OpenAI-совместимый) — перевод описания для локальной
+// генерации (22.12.2026: FLUX понимает только английский).
+// POST /v1/chat/completions → SSE-стрим как у OpenAI-совместимых серверов.
+// ---------------------------------------------------------------------------
+
+const textState = {
+  mode: 'ok', // ok | cyrillic | error
+  calls: 0,
+  lastBody: null
+};
+
+// «Перевод» по умолчанию — английский эквивалент тестового описания студии.
+const TRANSLATION_EN =
+  'A girl against the lighthouse background, red-haired girl from the sea, fantasy atmosphere.';
+
+const textServer = http.createServer((req, res) => {
+  const chunks = [];
+  req.on('data', (c) => chunks.push(c));
+  req.on('end', () => {
+    const url = req.url || '';
+    if (req.method === 'POST' && url === '/v1/chat/completions') {
+      let body = null;
+      try {
+        body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      } catch {
+        body = null;
+      }
+      textState.calls++;
+      textState.lastBody = body;
+      if (textState.mode === 'error') {
+        res.writeHead(500, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ error: { message: 'internal error' } }));
+      }
+      // Режим 'cyrillic': первый ответ оставляет кириллицу (проверяем повторную
+      // попытку), второй — чистый английский.
+      const reply =
+        textState.mode === 'cyrillic' && textState.calls === 1
+          ? 'Девушка на фоне маяка'
+          : TRANSLATION_EN;
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: reply } }] })}\n\n`);
+      res.write('data: [DONE]\n\n');
+      return res.end();
+    }
+    res.writeHead(404, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'not found' }));
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Запуск
 // ---------------------------------------------------------------------------
 
@@ -190,12 +246,16 @@ const dbFile = path.join(tmpDir, 'library.db');
 const assetsDir = path.join(tmpDir, 'assets');
 
 let mockUrl = '';
+let textUrl = '';
 let handle = null;
 
 async function main() {
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   mockUrl = `http://127.0.0.1:${server.address().port}`;
   log(`mock-сервер ComfyUI: ${mockUrl}`);
+  await new Promise((resolve) => textServer.listen(0, '127.0.0.1', resolve));
+  textUrl = `http://127.0.0.1:${textServer.address().port}`;
+  log(`mock текстового сервера: ${textUrl}/v1`);
 
   // === A. Утилиты ===========================================================
   check('normBase: слэши убираются, пустое → null',
@@ -490,6 +550,14 @@ async function main() {
     settings.get().image_local_url === mockUrl &&
     settings.get().image_local_steps === 5);
 
+  // Текстовый провайдер для перевода описания (22.12.2026): провайдер 'openai'
+  // требует адрес и явно выбранную модель — иначе resolveTextProvider бросает.
+  settings.save({ provider: 'openai', local_base_url: `${textUrl}/v1`, text_model: 'qwen-test' });
+  check('Настройки: текстовый провайдер для перевода (openai + адрес + модель)',
+    settings.get().provider === 'openai' &&
+    settings.get().local_base_url === `${textUrl}/v1` &&
+    settings.get().text_model === 'qwen-test');
+
   // === F. images.js: studioGenerate с источником 'local' ===================
   promptsMod.configure({ db: handle });
   images.configure({
@@ -520,6 +588,9 @@ async function main() {
 
   settings.save({ image_source: 'local', image_local_url: mockUrl, image_local_steps: 4 });
   resetState({ historyDelayMs: 300 });
+  textState.mode = 'ok';
+  textState.calls = 0;
+  textState.lastBody = null;
   const studioRes = await images.studioGenerate({
     bookId,
     description: 'Девушка на фоне маяка',
@@ -536,9 +607,30 @@ async function main() {
     .prepare("SELECT COUNT(*) AS c FROM ai_usage WHERE provider = 'comfyui' AND ok = 1 AND subsystem = 'image_generation'")
     .get().c;
   check('studioGenerate (local): ai_usage provider=comfyui ok=1', usageOk === 1, `строк: ${usageOk}`);
+  // Перевод описания (22.12.2026): в ComfyUI уходит английский перевод.
   const sentText = String((state.lastPromptBody && state.lastPromptBody.prompt['4'].inputs.text) || '');
-  check('studioGenerate (local): персонаж ушёл текстом (bio в промпте), без референсов',
-    sentText.includes('рыжеволосая девушка с моря') && state.lastPromptBody.prompt['4'].inputs.clip[0] === '2');
+  check('studioGenerate (local): в ComfyUI ушёл английский перевод (без кириллицы)',
+    sentText === TRANSLATION_EN && !images.hasCyrillic(sentText),
+    sentText.slice(0, 80));
+  const textMsg = String(
+    (textState.lastBody && textState.lastBody.messages && textState.lastBody.messages[0] &&
+      textState.lastBody.messages[0].content) || ''
+  );
+  check('studioGenerate (local): переводчику ушёл русский промпт (описание + персонажи)',
+    !!textState.lastBody && textState.lastBody.model === 'qwen-test' &&
+    textMsg.includes('Девушка на фоне маяка') && textMsg.includes('рыжеволосая девушка с моря'));
+  check('studioGenerate (local): персонаж ушёл текстом (bio в переводе), без референсов',
+    textMsg.includes('рыжеволосая девушка с моря') && state.lastPromptBody.prompt['4'].inputs.clip[0] === '2');
+  const assetPrompt = handle.prepare('SELECT prompt FROM image_asset WHERE id = ?').get(studioRes.imageId).prompt;
+  check('studioGenerate (local): в image_asset хранится русское описание',
+    assetPrompt.includes('Девушка на фоне маяка') && assetPrompt.includes('рыжеволосая девушка с моря'));
+  check('studioGenerate (local): raw.promptEn содержит перевод',
+    !!(studioRes.raw && studioRes.raw.promptEn === TRANSLATION_EN));
+  const usageTranslate = handle
+    .prepare("SELECT COUNT(*) AS c FROM ai_usage WHERE subsystem = 'scene_generation' AND provider = 'openai' AND ok = 1")
+    .get().c;
+  check('studioGenerate (local): расход перевода в ai_usage (scene_generation, openai)',
+    usageTranslate === 1, `строк: ${usageTranslate}`);
   check('studioGenerate (local): пропорция 2:3 → 768×1152',
     state.lastPromptBody.prompt['6'].inputs.width === 768 && state.lastPromptBody.prompt['6'].inputs.height === 1152);
 
@@ -555,6 +647,80 @@ async function main() {
     .get().c;
   check('studioGenerate (local): ошибка пишется в журнал ok=0',
     !!studioErr && usageFail === 1, studioErr ? studioErr.message : 'ошибки не возникло');
+
+  // === F2. Перевод описания для локальной генерации (22.12.2026) ===========
+  {
+    // Промпт без кириллицы — перевод не нужен: запрос к текстовому серверу
+    // не уходит, в ComfyUI уходит исходный промпт.
+    resetState({ historyDelayMs: 50 });
+    textState.mode = 'ok';
+    textState.calls = 0;
+    textState.lastBody = null;
+    const resEn = await images.generateImage({
+      source: 'local',
+      prompt: 'a red fox in the snow',
+      ratio: '1:1',
+      stylePreset: 'none',
+      bookId
+    });
+    check('Перевод: промпт без кириллицы — запрос к текстовому серверу не уходит',
+      textState.calls === 0 &&
+      String(state.lastPromptBody.prompt['4'].inputs.text) === 'a red fox in the snow' &&
+      resEn.apiPath === 'local' &&
+      !(resEn.raw && resEn.raw.promptEn),
+      `calls=${textState.calls}`);
+  }
+  {
+    // Ответ с кириллицей — повторная попытка с уточняющим указанием.
+    resetState({ historyDelayMs: 50 });
+    textState.mode = 'cyrillic';
+    textState.calls = 0;
+    textState.lastBody = null;
+    await images.generateImage({ source: 'local', prompt: 'закат над портом', ratio: '1:1', bookId });
+    const wfText = String(state.lastPromptBody.prompt['4'].inputs.text);
+    check('Перевод: кириллица в ответе — повторная попытка, итог без кириллицы',
+      textState.calls === 2 && wfText === TRANSLATION_EN && !images.hasCyrillic(wfText),
+      `calls=${textState.calls}, text=${wfText.slice(0, 60)}`);
+  }
+  {
+    // Ошибка текстового сервера — понятная ошибка; запрос в ComfyUI не уходит.
+    resetState({ historyDelayMs: 50 });
+    textState.mode = 'error';
+    textState.calls = 0;
+    textState.lastBody = null;
+    let err = null;
+    try {
+      await images.generateImage({ source: 'local', prompt: 'закат над портом', ratio: '1:1', bookId });
+    } catch (e) {
+      err = e;
+    }
+    check('Перевод: ошибка текстового сервера → понятная ошибка, ComfyUI не дёргается',
+      !!err && /Не удалось перевести описание/.test(err.message) && state.lastPromptBody === null,
+      err ? err.message.slice(0, 120) : 'ошибки не возникло');
+    const usageTransFail = handle
+      .prepare("SELECT COUNT(*) AS c FROM ai_usage WHERE subsystem = 'scene_generation' AND ok = 0")
+      .get().c;
+    check('Перевод: неудачный перевод пишется в журнал ok=0', usageTransFail === 1, `строк: ${usageTransFail}`);
+  }
+  {
+    // Текстовая модель не настроена — ошибка с подсказкой, что нужно.
+    settings.save({ text_model: 'auto' });
+    textState.mode = 'ok';
+    textState.calls = 0;
+    resetState({ historyDelayMs: 50 });
+    let err = null;
+    try {
+      await images.generateImage({ source: 'local', prompt: 'закат над портом', ratio: '1:1', bookId });
+    } catch (e) {
+      err = e;
+    }
+    check('Перевод: текстовая модель не выбрана → ошибка с подсказкой',
+      !!err && /нужно перевести описание на английский/.test(err.message),
+      err ? err.message.slice(0, 120) : 'ошибки не возникло');
+    settings.save({ text_model: 'qwen-test' });
+  }
+  check('Перевод: промпт image_translate есть в реестре (группа «Арт-студия»)',
+    promptsMod.list().some((p) => p.key === 'image_translate' && p.group === 'Арт-студия'));
 
   // === G. IPC ===============================================================
   const handlers = new Map();
@@ -590,6 +756,7 @@ main()
   .catch((e) => check(`исключение: ${e.message}`, false, e.stack ? e.stack.split('\n')[1]?.trim() : ''))
   .finally(() => {
     try { server.close(); } catch { /* уже закрыт */ }
+    try { textServer.close(); } catch { /* уже закрыт */ }
     try { if (handle) handle.close(); } catch { /* уже закрыта */ }
     for (const f of [dbFile, dbFile + '-wal', dbFile + '-shm']) {
       try { fs.unlinkSync(f); } catch { /* нет файла — не страшно */ }
