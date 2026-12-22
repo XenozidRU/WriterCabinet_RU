@@ -5,8 +5,10 @@
 // v1→v2→v3→v4→v5→v6→v7 с автобэкапами»).
 //
 // Что делает:
-//   1. Копирует боевую БД (%APPDATA%\kabir-cabinet\library.db + WAL/SHM) и
-//      папку assets во временный каталог (боевую БД НЕ открывает и не меняет).
+//   1. Копирует боевую БД (каталог данных разрешается как в приложении:
+//      указатель %APPDATA%\kabir-cabinet-pointer.txt → иначе
+//      %APPDATA%\kabir-cabinet; library.db + WAL/SHM) и папку assets во
+//      временный каталог (боевую БД НЕ открывает и не меняет).
 //   2. Откатывает копию к схеме v1: удаляет таблицы аудио (audio_segment/
 //      audio_asset) и музыкальных дорожек (music_track), пересобирает
 //      model_config (без колонки local_base_url,
@@ -44,7 +46,27 @@ const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const results = [];
 const check = (name, ok, extra = '') => results.push({ name, ok: !!ok, extra });
 
-const LIVE_DIR = path.join(process.env.APPDATA || '', 'kabir-cabinet');
+// Каталог данных разрешается так же, как в приложении (resolveDataDir в
+// main.js): файл-указатель %APPDATA%\kabir-cabinet-pointer.txt (UTF-16LE,
+// абсолютный путь) → иначе каталог по умолчанию %APPDATA%\kabir-cabinet.
+// Раньше LIVE_DIR был захардкожен на %APPDATA%\kabir-cabinet: если данные
+// установлены в другое место (указатель), боевая БД не находилась, и набор
+// ТИХО выходил с кодом 0, ничего не проверив (фикс 22.12.2026).
+function resolveDataDir() {
+  const appData = process.env.APPDATA || '';
+  const defaultDir = path.join(appData, 'kabir-cabinet');
+  try {
+    let p = fs.readFileSync(path.join(appData, 'kabir-cabinet-pointer.txt')).toString('utf16le');
+    if (p.charCodeAt(0) === 0xfeff) p = p.slice(1); // BOM — не должен быть, но снимем
+    p = p.trim();
+    if (p && path.isAbsolute(p)) return p;
+  } catch (e) {
+    /* нет указателя или не читается — каталог по умолчанию */
+  }
+  return defaultDir;
+}
+
+const LIVE_DIR = resolveDataDir();
 const LIVE_DB = path.join(LIVE_DIR, 'library.db');
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kabir-migrations-'));
@@ -98,10 +120,13 @@ function tableCounts(dbh) {
 function main() {
   // 1. Копия боевой БД.
   if (!fs.existsSync(LIVE_DB)) {
-    check('боевая БД найдена (%APPDATA%\\kabir-cabinet\\library.db)', false, LIVE_DB);
+    // Раньше здесь был молчаливый return — набор «зеленел» с кодом 0, ничего
+    // не проверив. Теперь — явный провал с итогом (фикс 22.12.2026).
+    check('боевая БД найдена (каталог данных из указателя/по умолчанию)', false, LIVE_DB);
+    dbh2summary();
     return;
   }
-  check('боевая БД найдена (%APPDATA%\\kabir-cabinet\\library.db)', true, LIVE_DB);
+  check('боевая БД найдена (каталог данных из указателя/по умолчанию)', true, LIVE_DB);
   for (const suffix of ['', '-wal', '-shm']) {
     const src = LIVE_DB + suffix;
     if (fs.existsSync(src)) fs.copyFileSync(src, path.join(userDataDir, 'library.db' + suffix));
