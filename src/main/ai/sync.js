@@ -127,8 +127,8 @@ const CONCEPT_FIELDS = [
 /**
  * Компактный снимок базы знаний книги для запроса синхронизации.
  * В отличие от buildBookContext (он для чата и включает последние сцены),
- * здесь текстов сцен нет — сцена уже передаётся отдельно — зато есть
- * ключевые точки.
+ * здесь текстов сцен нет — сцена уже передаётся отдельно — зато есть список
+ * глав и ключевые точки.
  * @returns {string}
  */
 function buildSnapshot(bookId) {
@@ -202,6 +202,24 @@ function buildSnapshot(bookId) {
       text: pls
         .map((p) => `- ${p.name || 'Без названия'}${p.description ? `: ${clip(p.description, 300)}` : ''}`)
         .join('\n')
+    });
+  }
+
+  // Список глав (без текстов): названия глав попадают в запрос, иначе модель
+  // знает их только через существующие ключевые точки и может промахнуться
+  // (наблюдение живого прогона WP10, 22.12.2026).
+  const chapters = dbh
+    .prepare(
+      `SELECT c.title
+         FROM chapter c JOIN act a ON a.id = c.act_id
+        WHERE c.book_id = ?
+        ORDER BY a.sort_order, c.sort_order, c.id LIMIT 60`
+    )
+    .all(bookId);
+  if (chapters.length) {
+    sections.push({
+      name: 'Главы книги',
+      text: chapters.map((c) => `- ${c.title || 'Без названия'}`).join('\n')
     });
   }
 
@@ -355,6 +373,20 @@ function extractJson(text) {
 function normStr(v, max = 4000) {
   const s = String(v ?? '').trim();
   return s.length > max ? s.slice(0, max) : s;
+}
+
+/**
+ * Нормализация названия для сравнения дублей: trim + lowercase.
+ * Сравнение выполняется на стороне JS: SQL lower() в SQLite работает только
+ * с ASCII и кириллицу не приводит к нижнему регистру, из-за чего проверка
+ * дублей атрибутов/вех в applyProposals молча не срабатывала (наблюдение
+ * живого прогона WP10, 22.12.2026). Держать в синхроне с нормализацией в
+ * buildLookups/normalizeProposals (там та же trim+toLowerCase).
+ * @param {unknown} s
+ * @returns {string}
+ */
+function normTitle(s) {
+  return String(s ?? '').trim().toLowerCase();
 }
 
 // --- Валидация предложений -------------------------------------------------------------
@@ -874,9 +906,13 @@ function applyProposals(_event, requestId, ids) {
             });
             continue;
           }
+          // Вторая линия защиты от дублей: сравнение на стороне JS (см. normTitle) —
+          // SQL lower() не работает с кириллицей.
+          const wantTitle = normTitle(p.title);
           const dup = dbh
-            .prepare('SELECT id FROM attribute WHERE character_id = ? AND lower(trim(title)) = ?')
-            .get(charId, String(p.title).trim().toLowerCase());
+            .prepare('SELECT title FROM attribute WHERE character_id = ?')
+            .all(charId)
+            .some((a) => normTitle(a.title) === wantTitle);
           if (dup) {
             skipped.push({ id: p.id, reason: 'атрибут с таким названием уже есть' });
             continue;
@@ -923,9 +959,13 @@ function applyProposals(_event, requestId, ids) {
             skipped.push({ id: p.id, reason: 'глава не найдена' });
             continue;
           }
+          // Вторая линия защиты от дублей: сравнение на стороне JS (см. normTitle) —
+          // SQL lower() не работает с кириллицей.
+          const wantKp = normTitle(p.title);
           const dup = dbh
-            .prepare('SELECT id FROM key_point WHERE chapter_id = ? AND lower(trim(title)) = ?')
-            .get(p.chapterId, String(p.title).trim().toLowerCase());
+            .prepare('SELECT title FROM key_point WHERE chapter_id = ?')
+            .all(p.chapterId)
+            .some((k) => normTitle(k.title) === wantKp);
           if (dup) {
             skipped.push({ id: p.id, reason: 'такая веха уже есть в главе' });
             continue;

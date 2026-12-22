@@ -4,12 +4,14 @@
 // на временной БД и ЛОКАЛЬНОМ мок-сервере Ollama (NDJSON). Сеть наружу не нужна.
 //
 // Покрыто: реестр промптов (sync_system/sync_task, валидация плейсхолдеров с
-// JSON-примерами), снимок базы знаний, толерантный разбор JSON (extractJson),
-// валидация предложений (дубли, неизвестные персонажи/главы, палитра цветов),
-// поток: предложения → выбор автора → применение (создание новых, дополнение
-// существующих без перезаписи), повторное применение, неразборчивый ответ
-// (повторная попытка → ошибка), «плавный» ответ после повтора, остановка
-// пользователем, валидация входа, журнал расхода (subsystem 'sync').
+// JSON-примерами), снимок базы знаний (включая список глав), толерантный разбор
+// JSON (extractJson), валидация предложений (дубли, неизвестные персонажи/главы,
+// палитра цветов), поток: предложения → выбор автора → применение (создание
+// новых, дополнение существующих без перезаписи), повторное применение, вторая
+// линия защиты от дублей при применении (кириллица — JS-сравнение вместо SQL
+// lower()), неразборчивый ответ (повторная попытка → ошибка), «плавный» ответ
+// после повтора, остановка пользователем, валидация входа, журнал расхода
+// (subsystem 'sync').
 //
 // Запуск: npm run smoke-sync
 // ============================================================================
@@ -242,6 +244,7 @@ try {
   const pl = structure.createPlotline(book.id, 'Линия');
   const act = structure.createAct(pl.id, 'Акт');
   const ch = structure.createChapter(act.id, 'Глава');
+  structure.createChapter(act.id, 'Глава 2'); // вторая глава — список глав в снимке
   const sc1 = structure.createScene(ch.id, 'Первая сцена');
   const sc2 = structure.createScene(ch.id, 'Пустая сцена');
   structure.saveScene(
@@ -268,6 +271,10 @@ try {
     snap.includes('== Персонажи ==') && snap.includes('Алиса') && snap.includes('Смелая героиня.')
   );
   check('снимок: содержит связи', snap.includes('Связи персонажей') && snap.includes('Линия'));
+  check(
+    'снимок: список глав книги (заголовки в порядке следования)',
+    snap.includes('== Главы книги ==\n- Глава\n- Глава 2')
+  );
 
   check('extractJson: голый объект', syncMod.extractJson('{"a":1}').a === 1);
   check(
@@ -481,7 +488,60 @@ try {
   );
 
   // ==========================================================================
-  // 9. Остановка пользователем
+  // 9. Вторая линия защиты от дублей при применении (кириллица)
+  // ==========================================================================
+  // Два запроса сформированы ДО применения: первый создаёт сущности, второй
+  // должен быть пропущен второй линией защиты. Сравнение — на стороне JS
+  // (SQL lower() в SQLite работает только с ASCII и кириллицу неlowercase'ит —
+  // наблюдение живого прогона WP10, 22.12.2026).
+  const dupRes = {
+    characters: [],
+    attributes: [{ character: 'Алиса', title: 'Прошлое', body: 'Спасал людей на водах.' }],
+    relations: [],
+    plotlines: [],
+    keyPoints: [{ chapter: 'Глава', title: 'Новая веха', description: 'Значимое событие.' }]
+  };
+  const dupDeltas = JSON.stringify(dupRes).match(/[\s\S]{1,50}/g) || [];
+  mockCtl.queue = [dupDeltas, dupDeltas];
+  const dupA = syncMod.startSync(null, sc1.id);
+  const dupB = syncMod.startSync(null, sc1.id);
+  const propA = await waitEvent('sync:proposal', (p) => p.requestId === dupA.requestId);
+  const propB = await waitEvent('sync:proposal', (p) => p.requestId === dupB.requestId);
+  check(
+    'вторая линия: оба запроса получили по 2 предложения',
+    !!propA && propA.proposals.length === 2 && !!propB && propB.proposals.length === 2,
+    `${propA ? propA.proposals.length : '—'}/${propB ? propB.proposals.length : '—'}`
+  );
+
+  const resA = syncMod.applyProposals(null, dupA.requestId, propA.proposals.map((p) => p.id));
+  check(
+    'вторая линия: первый запрос применён (2 сущности созданы)',
+    resA.applied === 2 && resA.skipped.length === 0,
+    JSON.stringify(resA)
+  );
+  const resB = syncMod.applyProposals(null, dupB.requestId, propB.proposals.map((p) => p.id));
+  check(
+    'вторая линия: кириллические дубли второго запроса пропущены',
+    resB.applied === 0 &&
+      resB.skipped.length === 2 &&
+      resB.skipped.some((s) => s.reason === 'атрибут с таким названием уже есть') &&
+      resB.skipped.some((s) => s.reason === 'такая веха уже есть в главе'),
+    JSON.stringify(resB)
+  );
+  const dupAttrCount = dbMod
+    .handle()
+    .prepare(
+      "SELECT COUNT(*) AS n FROM attribute a JOIN character c ON c.id = a.character_id WHERE c.id = ? AND a.title = 'Прошлое'"
+    )
+    .get(alice.id).n;
+  const dupKpCount = dbMod
+    .handle()
+    .prepare("SELECT COUNT(*) AS n FROM key_point WHERE chapter_id = ? AND title = 'Новая веха'")
+    .get(ch.id).n;
+  check('вторая линия: дубликаты не созданы (по одной записи)', dupAttrCount === 1 && dupKpCount === 1);
+
+  // ==========================================================================
+  // 10. Остановка пользователем
   // ==========================================================================
   mockCtl.queue = ['slow'];
   const startStop = syncMod.startSync(null, sc1.id);
@@ -491,7 +551,7 @@ try {
   check('остановка: повторный stop — стрим уже завершён', syncMod.stopSync(startStop.requestId).stopped === false);
 
   // ==========================================================================
-  // 10. Журнал расхода
+  // 11. Журнал расхода
   // ==========================================================================
   const usage = dbMod
     .handle()
