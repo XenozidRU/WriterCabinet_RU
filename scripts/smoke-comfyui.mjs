@@ -24,8 +24,9 @@
 //     текстового сервера (SSE /v1/chat/completions); в ComfyUI уходит перевод;
 //     в image_asset хранится русское описание; расход перевода в ai_usage;
 //     промпт без кириллицы — без запроса к текстовому серверу; кириллица в
-//     ответе — повторная попытка; ошибка текстового сервера — понятная ошибка
-//     и журнал ok=0; текстовая модель не выбрана — ошибка с подсказкой;
+//     ответе — повторная попытка; эхо инструк шаблона («RULES: …») — повторная
+//     попытка, а при повторе ошибка; ошибка текстового сервера — понятная
+//     ошибка и журнал ok=0; текстовая модель не выбрана — ошибка с подсказкой;
 //   • IPC: каналы images:presets (imageSource/imageLocalUrl) и
 //     images:local-check зарегистрированы и работают.
 // Запуск: npm run smoke-comfyui
@@ -221,12 +222,20 @@ const textServer = http.createServer((req, res) => {
         res.writeHead(500, { 'content-type': 'application/json' });
         return res.end(JSON.stringify({ error: { message: 'internal error' } }));
       }
-      // Режим 'cyrillic': первый ответ оставляет кириллицу (проверяем повторную
-      // попытку), второй — чистый английский.
-      const reply =
-        textState.mode === 'cyrillic' && textState.calls === 1
-          ? 'Девушка на фоне маяка'
-          : TRANSLATION_EN;
+      // Режимы ответа текстового сервера:
+      //  'cyrillic' — первый ответ оставляет кириллицу (проверяем повторную
+      //    попытку), второй — чистый английский;
+      //  'echo' — первый ответ содержит зачитанные инструкции шаблона + перевод
+      //    (инцидент 22.12.2026), второй — чистый перевод;
+      //  'echo-always' — ответ всегда с инструкциями шаблона (ожидаем ошибку);
+      //  'error' — HTTP 500.
+      let reply = TRANSLATION_EN;
+      if (textState.mode === 'cyrillic' && textState.calls === 1) reply = 'Девушка на фоне маяка';
+      else if (textState.mode === 'echo' && textState.calls === 1) {
+        reply = `RULES:\n— Translate the entire text fully into English.\n\n${TRANSLATION_EN}`;
+      } else if (textState.mode === 'echo-always') {
+        reply = 'RULES:\n— Translate the entire text fully into English.';
+      }
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
       res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: reply } }] })}\n\n`);
       res.write('data: [DONE]\n\n');
@@ -681,6 +690,35 @@ async function main() {
     check('Перевод: кириллица в ответе — повторная попытка, итог без кириллицы',
       textState.calls === 2 && wfText === TRANSLATION_EN && !images.hasCyrillic(wfText),
       `calls=${textState.calls}, text=${wfText.slice(0, 60)}`);
+  }
+  {
+    // Ответ с зачитанными инструкциями шаблона — повторная попытка
+    // (инцидент 22.12.2026: модель перевела всё сообщение вместе с «ПРАВИЛА»).
+    resetState({ historyDelayMs: 50 });
+    textState.mode = 'echo';
+    textState.calls = 0;
+    textState.lastBody = null;
+    await images.generateImage({ source: 'local', prompt: 'закат над портом', ratio: '1:1', bookId });
+    const wfText2 = String(state.lastPromptBody.prompt['4'].inputs.text);
+    check('Перевод: эхо инструкций шаблона — повторная попытка, итог чистый',
+      textState.calls === 2 && wfText2 === TRANSLATION_EN,
+      `calls=${textState.calls}, text=${wfText2.slice(0, 60)}`);
+  }
+  {
+    // Инструкции шаблона в ответе всегда — понятная ошибка; ComfyUI не дёргается.
+    resetState({ historyDelayMs: 50 });
+    textState.mode = 'echo-always';
+    textState.calls = 0;
+    textState.lastBody = null;
+    let err = null;
+    try {
+      await images.generateImage({ source: 'local', prompt: 'закат над портом', ratio: '1:1', bookId });
+    } catch (e) {
+      err = e;
+    }
+    check('Перевод: эхо инструкций без перевода — ошибка, ComfyUI не дёргается',
+      !!err && /вернула не перевод/.test(err.message) && state.lastPromptBody === null,
+      err ? err.message.slice(0, 100) : 'ошибки не возникло');
   }
   {
     // Ошибка текстового сервера — понятная ошибка; запрос в ComfyUI не уходит.

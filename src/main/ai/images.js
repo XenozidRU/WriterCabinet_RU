@@ -950,6 +950,21 @@ function cleanTranslation(raw) {
 }
 
 /**
+ * Похоже ли это на зачитанные инструкции шаблона вместо перевода?
+ * (Инцидент 22.12.2026: модель перевела всё сообщение ЦЕЛИКОМ, включая блок
+ * «ПРАВИЛА» — ответ начинался с «RULES: — Translate the entire text…», а
+ * перевод шёл в конце. Такой ответ загрязняет промпт для FLUX.)
+ */
+function looksLikeEchoedInstructions(text) {
+  const t = String(text || '').trim();
+  if (!t) return false;
+  if (/^(RULES|Rules|ПРАВИЛА|Правила)\s*:/i.test(t)) return true;
+  if (/Translate the entire text|Translate the text below|translate the text between/i.test(t)) return true;
+  if (/не должно остаться ни одного символа кириллицы|Верни ТОЛЬКО перевод/i.test(t)) return true;
+  return false;
+}
+
+/**
  * Перевод промпта на английский для локальной генерации (ComfyUI/FLUX).
  *
  * Текстовые энкодеры FLUX (T5-XXL + CLIP-L) обучены только на английском:
@@ -1011,6 +1026,12 @@ async function translatePromptForLocal(text, { bookId = null, signal = null, req
     if (out && hasCyrillic(out)) {
       out = await ask('В ответе остались русские слова — переведи полностью, не оставляй ни одного символа кириллицы.');
     }
+    if (out && looksLikeEchoedInstructions(out)) {
+      out = await ask(
+        'Ты вернул правила и пояснения вместо перевода. Верни ТОЛЬКО перевод текста между ' +
+          'разделителями — без правил, пояснений, кавычек и markdown.'
+      );
+    }
   } catch (e) {
     if (isCancellation(e)) throw e;
     try {
@@ -1047,6 +1068,12 @@ async function translatePromptForLocal(text, { bookId = null, signal = null, req
     // журнал не должен ломать результат
   }
   if (!out) throw new Error('Текстовая модель не вернула перевод описания — попробуйте ещё раз');
+  if (looksLikeEchoedInstructions(out)) {
+    throw new Error(
+      'Текстовая модель вернула не перевод, а инструкции шаблона — попробуйте сгенерировать ещё раз ' +
+        'или отредактируйте промпт «Перевод описания для локальной генерации»'
+    );
+  }
   return { text: out, translated: true };
 }
 
@@ -1529,6 +1556,7 @@ module.exports = {
   // перевод описания для локальной генерации — для тестов и отладки
   translatePromptForLocal,
   hasCyrillic,
+  looksLikeEchoedInstructions,
   // модели и пресеты
   listImageModels,
   setImageModel,
