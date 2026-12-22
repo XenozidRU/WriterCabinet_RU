@@ -12,6 +12,8 @@
 //   node scripts/live-check.mjs chat    — Strata (локальный OpenAI-сервер)
 //   node scripts/live-check.mjs images  — RouterAI (генерация изображений)
 //   node scripts/live-check.mjs tts     — RouterAI (синтез речи, WP15)
+//   node scripts/live-check.mjs comfyui — локальная генерация (ComfyUI +
+//                                          FLUX.1-schnell GGUF, 22.12.2026)
 //   node scripts/live-check.mjs         — все (по умолчанию)
 //
 // Ключи берутся из переменных окружения, никогда не сохраняются и не печатаются:
@@ -23,7 +25,8 @@
 // qwen4-35b-a3b-ud-q4_k_xl), LIVE_ROUTERAI_BASE (по умолчанию
 // https://routerai.ru/api/v1), LIVE_TTS_MODEL (модель озвучки; по умолчанию —
 // самая дешёвая, поддержвающая WAV: подбор эмпирический, см. checkTts),
-// LIVE_TTS_VOICE (голос; по умолчанию alloy).
+// LIVE_TTS_VOICE (голос; по умолчанию alloy), LIVE_COMFYUI_BASE (адрес
+// ComfyUI; по умолчанию http://127.0.0.1:8188).
 //
 // Коды выхода: 0 — все проверки PASS; 1 — есть FAIL; 2 — нет ключей для
 // запрошенного режима (проверка не выполнена).
@@ -367,6 +370,89 @@ async function checkTts() {
 }
 
 // ---------------------------------------------------------------------------
+// Локальная генерация изображений (ComfyUI, 22.12.2026 — бэклог §11 п.3):
+// реальный код images.js + comfyui.js против запущенного ComfyUI.
+// ---------------------------------------------------------------------------
+
+async function checkComfyui() {
+  const base = String(process.env.LIVE_COMFYUI_BASE || 'http://127.0.0.1:8188').replace(/\/+$/, '');
+  const comfyui = mod('ai/comfyui.js');
+
+  // Сервер должен быть запущен (ярлык «ЗАПУСК_ComfyUI» в F:\ComfyUI).
+  let stats;
+  try {
+    stats = await comfyui.checkServer(base);
+  } catch (e) {
+    console.log(`[comfyui] сервер недоступен (${base}) — живая проверка НЕ ВЫПОЛНЕНА: ${e.message}`);
+    return 2;
+  }
+  log(`[comfyui] ${base} — ComfyUI ${stats.version}, ${stats.device}, VRAM ${stats.vramTotalMb} МБ`);
+
+  const dbMod = mod('db.js');
+  const settings = mod('ai/settings.js');
+  const images = mod('ai/images.js');
+
+  // Временная БД и каталог assets — библиотека заказчика не затрагивается.
+  const dir = tmpDir('kabir-live-comfyui-');
+  dbMod.init(dir);
+  const db = dbMod.handle();
+  settings.configure({ db });
+  images.configure({
+    db,
+    assets: path.join(dir, 'assets'),
+    secrets: { getSecret: () => null },
+    orBaseUrl: () => 'http://127.0.0.1:1' // облако не должно использоваться
+  });
+  settings.save({ image_source: 'local', image_local_url: base, image_local_steps: 4 });
+
+  // 1. Список установленных на сервере моделей.
+  const models = await comfyui.listLocalModels(base);
+  check('ComfyUI-GGUF установлен, модели на месте',
+    models.ggufInstalled && models.unets.length > 0 && models.clips.length > 0 && models.vaes.length > 0,
+    `unet=${models.unets.join(',')}; clip=${models.clips.length}; vae=${models.vaes.length}`);
+  if (!(models.ggufInstalled && models.unets.length)) return 1;
+
+  // 2. Реальная генерация через фасад приложения (source='local').
+  const t0 = Date.now();
+  const out = await images.generateImage({
+    source: 'local',
+    prompt: 'Тестовое изображение: спелое красное яблоко на простом белом столе, мягкий дневной свет',
+    ratio: '1:1',
+    stylePreset: 'none',
+    kind: 'illustration'
+  });
+  const sec = ((Date.now() - t0) / 1000).toFixed(1);
+
+  // 3. Файл на диске + подпись изображения.
+  check('файл изображения сохранён', !!out.absPath && fs.existsSync(out.absPath), out.path || '');
+  const buf = fs.existsSync(out.absPath) ? fs.readFileSync(out.absPath) : Buffer.alloc(0);
+  check('подпись изображения корректна (PNG/JPEG/GIF/WebP)', imageSignatureOk(buf), `${buf.length} байт`);
+
+  // 4. Записи в БД: image_asset и расход ai_usage (provider='comfyui', схема v8).
+  const row = db.prepare('SELECT * FROM image_asset WHERE id = ?').get(out.imageId);
+  check('запись image_asset создана', !!row && row.ratio === '1:1' && row.kind === 'illustration', row ? `id=${row.id}` : 'нет');
+  const usage = db
+    .prepare("SELECT * FROM ai_usage WHERE subsystem = 'image_generation' ORDER BY id DESC LIMIT 1")
+    .get();
+  check(
+    'расход записан (image_generation, comfyui, ok=1)',
+    !!usage && usage.ok === 1 && usage.provider === 'comfyui',
+    usage ? `${usage.provider}/${usage.model}` : 'нет'
+  );
+  log(`         модель: ${out.model}; время ~${sec} с; файл: ${out.absPath}`);
+
+  // 5. Копия изображения в рабочую папку проекта — показать заказчику.
+  const extMap = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' };
+  const ext = extMap[out.mediaType] || 'png';
+  const destImg = path.resolve(root, '..', `живая-проверка-изображение-local.${ext}`);
+  fs.copyFileSync(out.absPath, destImg);
+  log(`         копия для заказчика: ${destImg}`);
+
+  cleanup(dir, dbMod);
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
 // Точка входа
 // ---------------------------------------------------------------------------
 
@@ -378,7 +464,7 @@ if (mode === 'all') {
   const { spawnSync } = require('node:child_process');
   const scriptPath = fileURLToPath(import.meta.url);
   let rcAll = 0;
-  for (const m of ['chat', 'images', 'tts']) {
+  for (const m of ['chat', 'images', 'tts', 'comfyui']) {
     const r = spawnSync(process.execPath, [scriptPath, m], { stdio: 'inherit' });
     if (r.status === 1) rcAll = 1;
     else if (r.status === 2 && rcAll !== 1) rcAll = 2;
@@ -399,6 +485,10 @@ if (mode === 'images' || mode === 'all') {
 if (mode === 'tts' || mode === 'all') {
   log('=== Живая проверка: озвучка через RouterAI (реальный код приложения) ===');
   rc = Math.max(rc, await checkTts());
+}
+if (mode === 'comfyui' || mode === 'all') {
+  log('=== Живая проверка: локальная генерация через ComfyUI (реальный код приложения) ===');
+  rc = Math.max(rc, await checkComfyui());
 }
 
 log('');

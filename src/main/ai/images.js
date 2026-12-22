@@ -33,8 +33,11 @@
 //   * успех = реальные байты изображения; иначе мягкая ошибка
 //     «модель отказала / не вернула изображение».
 //
-// Локальный источник ('local') — заглушка: «Локальная генерация изображений
-// пока не поддерживается…». Обложки серий — WP13, здесь не реализуются.
+// Локальный источник ('local') — генерация через ComfyUI (ai/comfyui.js,
+// 22.12.2026, бэклог §11 п.3): FLUX.1-schnell в GGUF-квантах (F:\AI GGUF
+// Models), workflow txt2img, ожидание по /history, скачивание по /view.
+// Источник выбирается настройкой image_source ('cloud' | 'local', meta).
+// Обложки серий — WP13, здесь не реализуются.
 // ============================================================================
 
 const fs = require('node:fs');
@@ -43,6 +46,7 @@ const crypto = require('node:crypto');
 
 const settings = require('./settings');
 const providers = require('./providers');
+const comfyui = require('./comfyui');
 const prompts = require('../prompts');
 const secrets = require('../secrets');
 
@@ -654,7 +658,7 @@ function saveAssetFile(buf, kind) {
  * Генерация одного изображения.
  *
  * @param {object} opts
- *   source      — 'openrouter' (по умолчанию) | 'local' (заглушка);
+ *   source      — 'openrouter' (по умолчанию) | 'local' (ComfyUI, 22.12.2026);
  *   model       — id модели (обязателен; иначе берётся из model_config);
  *   prompt      — базовый промпт (без стилевого суффикса);
  *   ratio       — '1:1' | '3:2' | '2:3' (параметр запроса, не текст);
@@ -686,11 +690,6 @@ async function generateImage(opts = {}) {
     requestId = null
   } = opts;
 
-  if (source === 'local') {
-    throw new Error(
-      'Локальная генерация изображений пока не поддерживается — генерация выполняется через OpenRouter/RouterAI или OpenAI-совместимый сервер с поддержкой изображений'
-    );
-  }
   if (signal && signal.aborted) throw new Error('Генерация отменена');
 
   const basePrompt = String(prompt || '').trim();
@@ -699,6 +698,82 @@ async function generateImage(opts = {}) {
   const finalPrompt = style.suffix ? `${basePrompt}\n\nСтиль: ${style.suffix}` : basePrompt;
   const finalRatio = normalizeRatio(ratio);
   const assetKind = KIND_FOLDER[kind] ? kind : 'illustration';
+
+  // --- локальная генерация (ComfyUI, 22.12.2026 — бэклог §11 п.3) ---------
+  // Модель не выбирается в облачном списке: берётся GGUF-файл, установленный
+  // на сервере ComfyUI (переопределение — settings.image_local_model). Расход
+  // пишется в ai_usage с provider='comfyui' (схема v8).
+  if (source === 'local') {
+    const cfg = settings.get();
+    const baseUrl = comfyui.normBase(cfg.image_local_url) || comfyui.DEFAULT_BASE;
+    let result;
+    try {
+      result = await comfyui.generateLocalImage({
+        baseUrl,
+        promptText: finalPrompt,
+        ratio: finalRatio,
+        steps: settings.getImageLocalSteps(),
+        unetName: settings.getImageLocalModel(),
+        signal,
+        onPhase: ({ phase, text }) => {
+          if (requestId) sendToWindow('images:progress', { requestId, phase, text });
+        }
+      });
+    } catch (e) {
+      try {
+        settings.logUsage({
+          bookId: bookId ?? null,
+          subsystem: 'image_generation',
+          provider: 'comfyui',
+          model: settings.getImageLocalModel() || 'comfyui',
+          promptTokens: providers.estimateTokens(finalPrompt),
+          completionTokens: 0,
+          ok: false
+        });
+      } catch {
+        // журнал не должен ломать основную ошибку
+      }
+      throw e;
+    }
+    const saved = saveAssetFile(result.buf, assetKind);
+    const stmt = dbh
+      .prepare(`INSERT INTO image_asset (book_id, kind, prompt, style, ratio, path) VALUES (?, ?, ?, ?, ?, ?)`)
+      .run(
+        bookId ?? null,
+        assetKind,
+        finalPrompt,
+        styleLabel !== undefined ? styleLabel : style.suffix ? style.label : null,
+        finalRatio,
+        saved.relPath
+      );
+    const imageId = Number(stmt.lastInsertRowid);
+    const usage = {
+      bookId: bookId ?? null,
+      model: result.unetName || 'comfyui',
+      promptTokens: providers.estimateTokens(finalPrompt),
+      completionTokens: 0,
+      ok: true
+    };
+    try {
+      settings.logUsage({ ...usage, subsystem: 'image_generation', provider: 'comfyui' });
+    } catch {
+      // журнал не должен ломать основной результат
+    }
+    return {
+      imageId,
+      path: saved.relPath,
+      absPath: saved.absPath,
+      mediaType: saved.mediaType,
+      dataUrl: bufferToDataUrl(result.buf, saved.mediaType),
+      usage,
+      raw: { promptId: result.promptId, filename: result.filename },
+      apiPath: 'local',
+      model: result.unetName || 'comfyui',
+      kind: assetKind,
+      ratio: finalRatio,
+      style: style.suffix ? style.label : null
+    };
+  }
 
   // --- подключение ---
   let conn;
@@ -946,18 +1021,28 @@ async function studioGenerate(req = {}, { requestId = null } = {}) {
     if (!finalDescription) throw new Error('Пустое описание — введите описание обложки');
   }
 
-  // 2. Подключение и модель изображений.
-  const conn = resolveImageProvider();
+  // 2. Источник изображений: 'cloud' (OpenRouter/совместимый API) или 'local'
+  //    (ComfyUI, 22.12.2026). Для локальной генерации облачное подключение и
+  //    список моделей не нужны — модель берётся с сервера ComfyUI.
+  const imageSource = settings.getImageSource();
+  let conn = null;
   let modelInfo = null;
-  try {
-    const list = await listImageModels({ provider: conn.provider, apiKey: conn.apiKey, baseUrl: conn.baseUrl, signal });
-    modelInfo = list.find((m) => m.id === conn.model) || null;
-  } catch {
-    modelInfo = null; // нет списка — путь А по умолчанию
+  if (imageSource !== 'local') {
+    conn = resolveImageProvider();
+    try {
+      const list = await listImageModels({ provider: conn.provider, apiKey: conn.apiKey, baseUrl: conn.baseUrl, signal });
+      modelInfo = list.find((m) => m.id === conn.model) || null;
+    } catch {
+      modelInfo = null; // нет списка — путь А по умолчанию
+    }
   }
 
   // 3. Персонажи: портреты → референсы (если модель их принимает), иначе текст.
-  const canTakeImages = !!(modelInfo && Array.isArray(modelInfo.inputModalities) && modelInfo.inputModalities.includes('image'));
+  //    Локальный GGUF-txt2img входные изображения не принимает — персонажи текстом.
+  const canTakeImages =
+    imageSource === 'local'
+      ? false
+      : !!(modelInfo && Array.isArray(modelInfo.inputModalities) && modelInfo.inputModalities.includes('image'));
   const references = [];
   const charTexts = [];
   for (const rawId of characterIds || []) {
@@ -993,7 +1078,20 @@ async function studioGenerate(req = {}, { requestId = null } = {}) {
     персонажи: charTexts.join('\n')
   });
 
-  // 5. Генерация.
+  // 5. Генерация (локальный источник — без облачного подключения).
+  if (imageSource === 'local') {
+    return generateImage({
+      source: 'local',
+      prompt: basePrompt,
+      ratio,
+      stylePreset,
+      signal,
+      bookId: bid,
+      kind,
+      styleLabel: undefined,
+      requestId
+    });
+  }
   return generateImage({
     source: 'openrouter',
     model: conn.model,
@@ -1224,8 +1322,23 @@ function registerIpc(ipcMain) {
   ipcMain.handle('images:presets', () => ({
     presets: STYLE_PRESETS.map((p) => ({ id: p.id, label: p.label })),
     ratios: RATIOS,
-    imageModel: settings.get().image_model
+    imageModel: settings.get().image_model,
+    // Локальная генерация (ComfyUI): источник и адрес сервера — для подписи
+    // в студии («Локальная генерация (ComfyUI)» вместо имени облачной модели).
+    imageSource: settings.getImageSource(),
+    imageLocalUrl: settings.getImageLocalUrl() || comfyui.DEFAULT_BASE
   }));
+
+  // --- локальная генерация (ComfyUI): проверка соединения + список моделей ---
+  ipcMain.handle('images:local-check', async (_e, opts) => {
+    const base =
+      String((opts && opts.baseUrl) || '').trim() ||
+      settings.getImageLocalUrl() ||
+      comfyui.DEFAULT_BASE;
+    const stats = await comfyui.checkServer(base, {});
+    const models = await comfyui.listLocalModels(base, {});
+    return { baseUrl: base, ...stats, ...models };
+  });
 
   // --- генерация (асинхронно: requestId → события прогресса/результата) ---
   ipcMain.handle('images:generate', (_e, req) => {
@@ -1277,6 +1390,8 @@ module.exports = {
   setImageModel,
   STYLE_PRESETS,
   RATIOS,
+  // локальная генерация (ComfyUI) — для тестов и отладки
+  comfyui,
   // галерея
   listAssets,
   uploadAsset,

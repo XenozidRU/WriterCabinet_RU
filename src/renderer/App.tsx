@@ -48,7 +48,7 @@ export default function App() {
         const st = await getDbStatus();
         if (!cancelled && st && st.ok && typeof st.userVersion === 'number') setSchemaVersion(st.userVersion);
       } catch {
-        // БД недоступна — покажем только «ТЗ v1.5»
+        // БД недоступна — покажем только «ТЗ v1.6»
       }
     })();
     return () => {

@@ -2,7 +2,7 @@
 // ============================================================================
 // Тест миграций схемы на копии боевой БД (вехи M2/M3, план фазы 2 §3, план
 // фазы 3 WP14, WP17 и WP19: «проверка на копии боевой БД — миграции
-// v1→v2→v3→v4→v5→v6→v7 с автобэкапами»).
+// v1→v2→v3→v4→v5→v6→v7→v8 с автобэкапами»).
 //
 // Что делает:
 //   1. Копирует боевую БД (каталог данных разрешается как в приложении:
@@ -17,14 +17,14 @@
 //      инверсия миграций v1→v2/v3→v4/v5 из src/main/migrations.js;
 //      user_version=1, meta.schema_version='1'; добавляет две строки-маркера.
 //   3. Вызывает НАСТОЯЩИЙ db.init(userDataDir) — реальный код-путь запуска
-//      приложения: обнаружение user_version<7 → backups.createMigrationBackup
+//      приложения: обнаружение user_version<8 → backups.createMigrationBackup
 //      (VACUUM INTO + копия assets + запись в таблицу backup) → миграции
-//      v1→v2→v3→v4→v5→v6→v7 в одной транзакции каждая.
-//   4. Проверяет: user_version=7 и meta.schema_version='7'; PRAGMA
+//      v1→v2→v3→v4→v5→v6→v7→v8 в одной транзакции каждая.
+//   4. Проверяет: user_version=8 и meta.schema_version='8'; PRAGMA
 //      integrity_check; сохранность данных (счётчики строк до/после, строки-
 //      маркеры, модель-конфиг); новые CHECK'ы пропускают 'openai'/'import'/
-//      'image_generation'/'tts'/'narration'; таблицы аудио и music_track
-//      созданы заново; character.
+//      'image_generation'/'tts'/'narration'/'comfyui'; таблицы аудио и
+//      music_track созданы заново; character.
 //      voice_id, model_config.tts_model/tts_base_url на месте; бэкап создан
 //      (папка migration-1to2-*, library.db внутри — снимок v1, assets
 //      скопированы, запись в backup); повторный запуск (отдельный процесс)
@@ -230,7 +230,7 @@ function main() {
   } catch (e) {
     initError = e;
   }
-  check('db.init на копии v1: миграции v1→v7 прошли без ошибок', initError === null && status !== null,
+  check('db.init на копии v1: миграции v1→v8 прошли без ошибок', initError === null && status !== null,
     initError ? initError.message : `userVersion=${status && status.userVersion}, tables=${status && status.tables}`);
   if (initError || !status) {
     dbh2summary();
@@ -239,8 +239,8 @@ function main() {
   const dbh2 = db.handle();
 
   // 4. Проверки после миграции.
-  check('user_version=7 и meta.schema_version=7',
-    status.userVersion === 7 && status.schemaVersion === '7',
+  check('user_version=8 и meta.schema_version=8',
+    status.userVersion === 8 && status.schemaVersion === '8',
     `userVersion=${status.userVersion}, meta=${status.schemaVersion}`);
   check('PRAGMA integrity_check — ok', dbh2.pragma('integrity_check', { simple: true }) === 'ok');
 
@@ -251,6 +251,8 @@ function main() {
   check('схема v6: ai_usage содержит import, image_generation, tts, narration и openai',
     /'import'/.test(usageSql) && /'image_generation'/.test(usageSql) && /'tts'/.test(usageSql) &&
     /'narration'/.test(usageSql) && /'openai'/.test(usageSql));
+  check('схема v8: ai_usage содержит провайдера comfyui (локальная генерация)',
+    /'comfyui'/.test(usageSql));
   const mcCols5 = dbh2.prepare('PRAGMA table_info(model_config)').all().map((c) => c.name);
   check('схема v5: model_config содержит tts_model и tts_base_url',
     mcCols5.includes('tts_model') && mcCols5.includes('tts_base_url'));
@@ -284,7 +286,7 @@ function main() {
     diff.length === 0, diff.join('; ') || 'все таблицы совпали');
 
   const markers = dbh2.prepare('SELECT COUNT(*) AS c FROM ai_usage WHERE model IN (?, ?)').get(markerModelA, markerModelB);
-  check('строки-маркеры дожили до v7', markers.c === 2, `найдено ${markers.c} из 2`);
+  check('строки-маркеры дожили до v8', markers.c === 2, `найдено ${markers.c} из 2`);
   const cfgAfter = dbh2.prepare('SELECT * FROM model_config WHERE id = 1').get() || null;
   const cfgSame = cfgBefore && cfgAfter &&
     cfgAfter.text_model === cfgBefore.text_model &&
@@ -337,6 +339,18 @@ function main() {
   }
   check("CHECK v6: запись ai_usage с subsystem='narration' проходит", insertNarrOk, insertNarrErr);
 
+  let insertComfyOk = true;
+  let insertComfyErr = '';
+  try {
+    const info4 = dbh2.prepare(`INSERT INTO ai_usage (book_id, subsystem, provider, model, prompt_tokens, completion_tokens, ok, created_at)
+                               VALUES (NULL, 'image_generation', 'comfyui', 'migration-check-v8', 0, 0, 1, datetime('now'))`).run();
+    dbh2.prepare('DELETE FROM ai_usage WHERE id = ?').run(info4.lastInsertRowid);
+  } catch (e) {
+    insertComfyOk = false;
+    insertComfyErr = e.message;
+  }
+  check("CHECK v8: запись ai_usage с provider='comfyui' проходит", insertComfyOk, insertComfyErr);
+
   // Бэкап перед миграцией.
   const backupRows = dbh2.prepare("SELECT * FROM backup WHERE kind = 'auto' AND path LIKE '%migration-1to2-%'").all();
   check('автобэкап перед миграцией: запись в таблице backup', backupRows.length === 1,
@@ -359,9 +373,9 @@ function main() {
 
   // Идемпотентность: runMigrations-guard в этом же процессе.
   const migrations = require('../src/main/migrations.js');
-  const guard = migrations.runMigrations(dbh2, { toVersion: 7 });
-  check('runMigrations-guard: повторный вызов на v7 ничего не мигрирует',
-    guard.migrated === false && guard.from === 7 && guard.to === 7, JSON.stringify(guard));
+  const guard = migrations.runMigrations(dbh2, { toVersion: 8 });
+  check('runMigrations-guard: повторный вызов на v8 ничего не мигрирует',
+    guard.migrated === false && guard.from === 8 && guard.to === 8, JSON.stringify(guard));
 
   dbh2.close();
 
@@ -381,8 +395,8 @@ function main() {
   } catch (e) {
     second = { error: e.message };
   }
-  check('повторный запуск (отдельный процесс): БД уже v7, без миграций',
-    second && second.userVersion === 7 && second.schemaVersion === '7',
+  check('повторный запуск (отдельный процесс): БД уже v8, без миграций',
+    second && second.userVersion === 8 && second.schemaVersion === '8',
     second ? JSON.stringify(second) : 'не удалось запустить');
   const dbh3 = new Database(copyDb, { readonly: true });
   const backupCountAfter = dbh3.prepare("SELECT COUNT(*) AS c FROM backup WHERE kind='auto' AND path LIKE '%migration-1to2-%'").get().c;

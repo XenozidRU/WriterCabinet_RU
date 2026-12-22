@@ -104,6 +104,8 @@ export default function StudioScreen({
   const [presets, setPresets] = useState<ImageStylePreset[]>([]);
   const [ratios, setRatios] = useState<string[]>(['1:1', '3:2', '2:3']);
   const [imageModel, setImageModel] = useState<string | null>(null);
+  // Локальная генерация (ComfyUI, 22.12.2026): источник изображений для подписи.
+  const [imageSource, setImageSource] = useState<'cloud' | 'local'>('cloud');
   const [charIds, setCharIds] = useState<number[]>([]);
 
   // --- Данные книги ---
@@ -184,6 +186,7 @@ export default function StudioScreen({
         setPresets(p.presets ?? []);
         if (Array.isArray(p.ratios) && p.ratios.length > 0) setRatios(p.ratios);
         setImageModel(p.imageModel ?? null);
+        setImageSource(p.imageSource === 'local' ? 'local' : 'cloud');
       })
       .catch(() => undefined);
   }, [refreshLibrary]);
@@ -567,15 +570,26 @@ export default function StudioScreen({
                 ))}
               </select>
             </label>
-            {imageModel && (
+            {imageSource === 'local' ? (
               <p className="field__hint">
-                Модель изображений: {imageModel}{' '}
+                Локальная генерация (ComfyUI){' '}
                 {onOpenModels && (
                   <button type="button" className="btn btn--small btn--ghost" onClick={onOpenModels}>
-                    (изменить на экране «Модели»)
+                    (настройки на экране «Модели»)
                   </button>
                 )}
               </p>
+            ) : (
+              imageModel && (
+                <p className="field__hint">
+                  Модель изображений: {imageModel}{' '}
+                  {onOpenModels && (
+                    <button type="button" className="btn btn--small btn--ghost" onClick={onOpenModels}>
+                      (изменить на экране «Модели»)
+                    </button>
+                  )}
+                </p>
+              )
             )}
           </div>
 

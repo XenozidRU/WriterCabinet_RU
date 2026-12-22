@@ -300,6 +300,9 @@ contextBridge.exposeInMainWorld('api', {
     generate: (req) => ipcRenderer.invoke('images:generate', req),
     cancel: (requestId) => ipcRenderer.invoke('images:cancel', requestId),
     improve: (req) => ipcRenderer.invoke('images:improve', req),
+    // Локальная генерация (ComfyUI, 22.12.2026): проверка соединения и
+    // список установленных на сервере моделей (GGUF/clip/vae).
+    localCheck: (opts) => ipcRenderer.invoke('images:local-check', opts),
     onProgress: (callback) => {
       const handler = (_e, payload) => callback(payload);
       ipcRenderer.on('images:progress', handler);

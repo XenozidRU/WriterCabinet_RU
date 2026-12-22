@@ -209,8 +209,8 @@ try {
   log('БД: инициализирована');
 
   check(
-    'Схема: user_version = 7',
-    db.pragma('user_version', { simple: true }) === 7,
+    'Схема: user_version = 8',
+    db.pragma('user_version', { simple: true }) === 8,
     `user_version=${db.pragma('user_version', { simple: true })}`
   );
   const usageSql = db
@@ -497,11 +497,16 @@ try {
   // ==========================================================================
   // 5. Ошибки генерации
   // ==========================================================================
+  // Локальный источник (ComfyUI, 22.12.2026 — бэклог §11 п.3): при выключенном
+  // сервере — понятная ошибка. Адрес — заведомо «мёртвый» порт, чтобы тест не
+  // зависел от того, запущен ли ComfyUI на машине.
+  aiSettings.save({ image_source: 'local', image_local_url: 'http://127.0.0.1:59999' });
   await expectError(
-    () => images.generateImage({ source: 'local', model: 'img-a', prompt: 'тест', ...connOr }),
-    /пока не поддерживается/,
-    'Локальный источник: заглушка «пока не поддерживается»'
+    () => images.generateImage({ source: 'local', prompt: 'тест' }),
+    /недоступен/,
+    'Локальный источник: ошибка при выключенном сервере ComfyUI'
   );
+  aiSettings.save({ image_source: 'cloud', image_local_url: null });
 
   await expectError(
     () => images.generateImage({ model: 'img-a', prompt: '', modelInfo: infoTextOnly, bookId, ...connOr }),

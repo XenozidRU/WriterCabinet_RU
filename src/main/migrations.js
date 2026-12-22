@@ -19,6 +19,9 @@
 // таблица music_track (WAV-дорожки, загруженные в книгу; привязка к главе или
 // ко всей книге; сведение в мастер главы). CHECK-ограничений не меняет —
 // достаточно CREATE TABLE, пересборка таблиц не требуется.
+// Схема v8 (22.12.2026, бэклог §11 п.3 — локальная генерация изображений):
+// CHECK в ai_usage.provider расширяется значением 'comfyui' (запросы к
+// локальному серверу ComfyUI) — та же пересборка ai_usage.
 //
 // Вызывается из db.init() для существующих БД, где user_version < SCHEMA_VERSION.
 // Перед первой миграцией db.init делает синхронный бэкап (backups.
@@ -496,13 +499,77 @@ function migrateV6toV7(db) {
   }
 }
 
+/**
+ * v7 → v8 (22.12.2026, бэклог §11 п.3 — локальная генерация изображений).
+ * ai_usage: + CHECK провайдер 'comfyui' (запросы к локальному серверу
+ * ComfyUI; расход учитывается как и у облачных генераторов).
+ * Данные строк полностью сохраняются; индекс ai_usage пересоздаётся.
+ */
+function migrateV7toV8(db) {
+  // Идемпотентность: смотрим на фактический CHECK ai_usage (sqlite_master.sql),
+  // а не только на user_version — возможно, предыдущая попытка прервалась.
+  const usageSql = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ai_usage'")
+    .get()?.sql ?? '';
+  const hasComfyui = /'comfyui'/.test(usageSql);
+
+  if (hasComfyui) {
+    // CHECK уже обновлён (прерванная попытка) — просто версии.
+    db.exec("UPDATE meta SET value = '8' WHERE key = 'schema_version'");
+    db.pragma('user_version = 8');
+    return;
+  }
+
+  db.exec('BEGIN');
+  try {
+    db.exec(`
+      CREATE TABLE ai_usage_new (
+        id                INTEGER PRIMARY KEY AUTOINCREMENT,
+        book_id           INTEGER REFERENCES book(id) ON DELETE SET NULL,
+        subsystem         TEXT NOT NULL
+                          CHECK (subsystem IN ('chat', 'scene_generation', 'router',
+                                               'context_search', 'style_analysis',
+                                               'smart_edit', 'sync', 'import',
+                                               'image_generation', 'tts',
+                                               'narration')),
+        provider          TEXT NOT NULL
+                          CHECK (provider IN ('openrouter', 'ollama', 'openai', 'comfyui')),
+        model             TEXT NOT NULL,
+        prompt_tokens     INTEGER NOT NULL DEFAULT 0,
+        completion_tokens INTEGER NOT NULL DEFAULT 0,
+        ok                INTEGER NOT NULL DEFAULT 1,
+        created_at        TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      INSERT INTO ai_usage_new
+        (id, book_id, subsystem, provider, model, prompt_tokens,
+         completion_tokens, ok, created_at)
+      SELECT
+         id, book_id, subsystem, provider, model, prompt_tokens,
+         completion_tokens, ok, created_at
+        FROM ai_usage;
+      DROP TABLE ai_usage;
+      ALTER TABLE ai_usage_new RENAME TO ai_usage;
+      CREATE INDEX ix_usage_book ON ai_usage(book_id, created_at);
+    `);
+
+    // Служебные версии.
+    db.exec("UPDATE meta SET value = '8' WHERE key = 'schema_version'");
+    db.pragma('user_version = 8');
+    db.exec('COMMIT');
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch { /* транзакция могла уже откатиться */ }
+    throw new Error(`Миграция схемы v7→v8 не удалась: ${e.message}`);
+  }
+}
+
 const MIGRATIONS = {
   1: migrateV1toV2,
   2: migrateV2toV3,
   3: migrateV3toV4,
   4: migrateV4toV5,
   5: migrateV5toV6,
-  6: migrateV6toV7
+  6: migrateV6toV7,
+  7: migrateV7toV8
 };
 
 /**
@@ -545,5 +612,6 @@ module.exports = {
   migrateV3toV4,
   migrateV4toV5,
   migrateV5toV6,
-  migrateV6toV7
+  migrateV6toV7,
+  migrateV7toV8
 };

@@ -4,7 +4,7 @@
 -- Файл БД:      %APPDATA%\kabir-cabinet\library.db (+ папка ассетов рядом)
 -- СУБД:         SQLite, доступ через better-sqlite3.
 --                При каждом подключении обязательно: PRAGMA foreign_keys = ON;
--- Версия схемы: PRAGMA user_version = 7  (и дублируется в таблице meta)
+-- Версия схемы: PRAGMA user_version = 8  (и дублируется в таблице meta)
 -- Основание:    ТЗ «Кабинет Кабира» v1.2 от 12.12.2026, раздел 6 «Модель
 --               данных»; функциональные требования — разделы 5.1–5.3.
 -- История версий:
@@ -36,6 +36,10 @@
 --        сведение в мастер главы). Миграция v6→v7: src/main/migrations.js
 --        (CREATE TABLE IF NOT EXISTS, идемпотентна; перед миграцией —
 --        синхронный бэкап VACUUM INTO).
+--   v8 — 22.12.2026 (отложенный бэклог §11 п.3): локальная генерация
+--        изображений. В ai_usage разрешён провайдер 'comfyui' (запросы к
+--        локальному серверу ComfyUI). Миграция v7→v8: src/main/migrations.js
+--        (пересборка ai_usage, перед миграцией — синхронный бэкап VACUUM INTO).
 --
 -- Соглашения:
 --   * id              — INTEGER PRIMARY KEY AUTOINCREMENT;
@@ -111,7 +115,7 @@
 -- ============================================================================
 
 PRAGMA foreign_keys = ON;
-PRAGMA user_version = 7;
+PRAGMA user_version = 8;
 
 BEGIN;
 
@@ -476,9 +480,11 @@ CREATE TABLE ai_usage (
                       -- 'narration' — мастер подготовки озвучки (WP17):
                       -- нарезка текста главы на сегменты повествование/диалог
     provider          TEXT NOT NULL
-                      CHECK (provider IN ('openrouter', 'ollama', 'openai')),
+                      CHECK (provider IN ('openrouter', 'ollama', 'openai', 'comfyui')),
                       -- 'openai' — локальный/внешний сервер с OpenAI-совместимым
                       -- API (WP9); например, Strata/LM Studio/vLLM/llama.cpp
+                      -- 'comfyui' — локальная генерация изображений через
+                      -- ComfyUI (22.12.2026, бэклог §11 п.3; схема v8)
     model             TEXT NOT NULL,
     prompt_tokens     INTEGER NOT NULL DEFAULT 0,
     completion_tokens INTEGER NOT NULL DEFAULT 0,
@@ -538,7 +544,7 @@ CREATE TABLE app_settings (
     map_view           TEXT NOT NULL DEFAULT 'graph'
                        CHECK (map_view IN ('list', 'graph')),
     map_scenes_as_list INTEGER NOT NULL DEFAULT 1,  -- «показывать сцены списком»
-    plotlines_per_page INTEGER NOT NULL DEFAULT 2, -- «сюжетных линий на стр.» (от 2 до 5, отладка №3)
+    plotlines_per_page INTEGER NOT NULL DEFAULT 10, -- «сюжетных линий на стр.»
     workspace_behavior TEXT NOT NULL DEFAULT 'auto',
                        -- поведение рабочей области (автопереключение вкладок и т.п.)
     updated_at         TEXT NOT NULL DEFAULT (datetime('now'))
@@ -678,7 +684,7 @@ END;
 -- 12. Служебные записи
 -- ============================================================================
 
-INSERT INTO meta(key, value) VALUES ('schema_version', '7');
+INSERT INTO meta(key, value) VALUES ('schema_version', '8');
 
 COMMIT;
 
@@ -703,6 +709,6 @@ COMMIT;
 -- audio_asset/audio_segment, model_config.tts_model/tts_base_url,
 -- character.voice_id, пересборка ai_usage с 'tts'; v5→v6 — пересборка
 -- ai_usage с 'narration'; v6→v7 — таблица music_track (CREATE TABLE IF NOT
--- EXISTS, идемпотентна));
+-- EXISTS, идемпотентна); v7→v8 — пересборка ai_usage с провайдером 'comfyui'));
 -- db.init применяет миграции автоматически, перед первой миграцией делается
 -- синхронный бэкап (VACUUM INTO + копия ассетов, запись в таблицу backup).

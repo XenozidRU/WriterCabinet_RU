@@ -1,11 +1,12 @@
 // ============================================================================
 // Самопроверка слоя БД (S0.3). Создаёт временную БД, применяет схему и
-// проверяет: user_version (6), состав (30 таблиц / 4 триггера), meta,
-// структуру v2/v3/v4/v5/v6 (model_config.local_base_url, провайдер 'openai' в
-// CHECK, подсистемы 'import'/'image_generation'/'tts'/'narration' в CHECK
-// ai_usage, model_config.tts_model/tts_base_url, character.voice_id, таблицы
-// audio_asset/audio_segment), каскадное удаление книги, отклонение обратной
-// связи триггером, WAL.
+// проверяет: user_version (8), состав (31 таблица / 4 триггера), meta,
+// структуру v2/v3/v4/v5/v6/v7/v8 (model_config.local_base_url, провайдер
+// 'openai' в CHECK, подсистемы 'import'/'image_generation'/'tts'/'narration' в
+// CHECK ai_usage, провайдер 'comfyui' в CHECK ai_usage (v8 — локальная
+// генерация изображений), model_config.tts_model/tts_base_url,
+// character.voice_id, таблицы audio_asset/audio_segment/music_track),
+// каскадное удаление книги, отклонение обратной связи триггером, WAL.
 // Запуск: npm run smoke
 // ============================================================================
 
@@ -34,7 +35,7 @@ try {
   db.exec(fs.readFileSync(schemaFile, 'utf8'));
 
   const uv = db.pragma('user_version', { simple: true });
-  check('PRAGMA user_version = 7', uv === 7, `получено ${uv}`);
+  check('PRAGMA user_version = 8', uv === 8, `получено ${uv}`);
 
   const count = (type) =>
     db.prepare("SELECT COUNT(*) AS c FROM sqlite_master WHERE type = ? AND name NOT LIKE 'sqlite_%'").get(type).c;
@@ -44,7 +45,7 @@ try {
   check('4 триггера', triggers === 4, `получено ${triggers}`);
 
   const metaVer = db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get();
-  check("meta.schema_version = '7'", metaVer?.value === '7', `получено ${metaVer?.value}`);
+  check("meta.schema_version = '8'", metaVer?.value === '8', `получено ${metaVer?.value}`);
 
   // --- WP9 (schema v2): локальные OpenAI-совместимые серверы ----------------
   const mcCols = db.prepare('PRAGMA table_info(model_config)').all().map((c) => c.name);
@@ -79,6 +80,14 @@ try {
     usageRejected = true;
   }
   check("ai_usage отклоняет неизвестного провайдера ('grok')", usageRejected);
+
+  // --- схема v8 (22.12.2026): локальная генерация изображений (ComfyUI) ----
+  db.prepare(
+    "INSERT INTO ai_usage (subsystem, provider, model, prompt_tokens, completion_tokens, ok) VALUES ('image_generation', 'comfyui', 'flux1-schnell-Q4_K_S.gguf', 10, 0, 1)"
+  ).run();
+  check("ai_usage принимает provider='comfyui' (v8)",
+    db.prepare("SELECT COUNT(*) c FROM ai_usage WHERE provider = 'comfyui'").get().c === 1);
+  db.prepare("DELETE FROM ai_usage WHERE provider = 'comfyui'").run();
   db.prepare("DELETE FROM ai_usage WHERE provider = 'openai'").run();
 
   // --- WP11 (schema v3): подсистема 'import' в CHECK ai_usage ----------------

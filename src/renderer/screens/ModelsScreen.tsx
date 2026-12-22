@@ -8,6 +8,7 @@ import type {
   AiUsageAll,
   AiUsageRecentRow,
   ImageModelInfo,
+  LocalImagesCheckResult,
   ProviderCheckResult,
   TtsModelInfo
 } from '../api';
@@ -255,6 +256,15 @@ export default function ModelsScreen() {
   const [imgListError, setImgListError] = useState<string | null>(null);
   const [imgListLoaded, setImgListLoaded] = useState(false);
 
+  // Локальная генерация изображений (ComfyUI, 22.12.2026 — бэклог §11 п.3):
+  // источник ('cloud' | 'local'), адрес сервера, число шагов, проверка соединения.
+  const [imageSource, setImageSource] = useState<'cloud' | 'local'>('cloud');
+  const [localUrl, setLocalUrl] = useState('');
+  const [localSteps, setLocalSteps] = useState('4');
+  const [localCheckBusy, setLocalCheckBusy] = useState(false);
+  const [localCheckResult, setLocalCheckResult] = useState<LocalImagesCheckResult | null>(null);
+  const [localCheckError, setLocalCheckError] = useState<string | null>(null);
+
   // WP15: модель озвучки и источник облачного TTS (ответ О1: источник настраиваемый).
   const [ttsModel, setTtsModelDraft] = useState('');
   const [ttsBaseUrl, setTtsBaseUrlDraft] = useState('');
@@ -295,6 +305,10 @@ export default function ModelsScreen() {
     setImportReasoning(view.config.import_reasoning_level ?? 'low');
     setPriceTier(view.config.price_tier);
     setImageModelDraft(view.config.image_model ?? '');
+    // Локальная генерация изображений (ComfyUI).
+    setImageSource(view.config.image_source === 'local' ? 'local' : 'cloud');
+    setLocalUrl(view.config.image_local_url ?? '');
+    setLocalSteps(String(view.config.image_local_steps ?? 4));
     // WP15: модель озвучки и адрес источника облачного TTS.
     setTtsModelDraft(view.config.tts_model ?? '');
     setTtsBaseUrlDraft(view.config.tts_base_url ?? '');
@@ -356,6 +370,10 @@ export default function ModelsScreen() {
         price_tier: priceTier,
         // WP12: модель изображений (пусто — не выбрана).
         image_model: imageModel.trim() || null,
+        // Локальная генерация изображений (ComfyUI, 22.12.2026).
+        image_source: imageSource,
+        image_local_url: localUrl.trim() || null,
+        image_local_steps: Math.min(50, Math.max(1, Math.round(Number(localSteps)) || 4)),
         // WP15: модель озвучки и источник облачного TTS (пустой адрес —
         // значение по умолчанию RouterAI; нормализация в главном процессе).
         tts_model: ttsModel.trim() || null,
@@ -531,6 +549,22 @@ export default function ModelsScreen() {
       setImgListError(dialogError(e));
     } finally {
       setImgListBusy(false);
+    }
+  };
+
+  // Локальная генерация (ComfyUI, 22.12.2026): проверка соединения и список
+  // установленных на сервере моделей (GGUF/clip/vae). Адрес — из черновика поля.
+  const runLocalImagesCheck = async () => {
+    setLocalCheckBusy(true);
+    setLocalCheckError(null);
+    setLocalCheckResult(null);
+    try {
+      const res = await api.checkLocalImages({ baseUrl: localUrl.trim() });
+      setLocalCheckResult(res);
+    } catch (e) {
+      setLocalCheckError(dialogError(e));
+    } finally {
+      setLocalCheckBusy(false);
     }
   };
 
@@ -1063,6 +1097,131 @@ export default function ModelsScreen() {
             </div>
           )}
         </div>
+
+        {/* Локальная генерация изображений (ComfyUI, 22.12.2026 — бэклог §11 п.3):
+            источник 'cloud' | 'local', адрес сервера, шаги, проверка соединения. */}
+        <div className="field">
+          <span className="field__label">Источник изображений</span>
+          <div className="seg" role="group" aria-label="Источник изображений">
+            <button
+              type="button"
+              className={`seg__btn${imageSource === 'cloud' ? ' seg__btn--active' : ''}`}
+              title="Облачная генерация через OpenRouter/RouterAI (по API-ключу)"
+              onClick={() => {
+                setImageSource('cloud');
+                markDirty();
+              }}
+            >
+              Облако
+            </button>
+            <button
+              type="button"
+              className={`seg__btn${imageSource === 'local' ? ' seg__btn--active' : ''}`}
+              title="Локальная генерация на этом компьютере через ComfyUI (бесплатно, без интернета)"
+              onClick={() => {
+                setImageSource('local');
+                markDirty();
+              }}
+            >
+              Локально (ComfyUI)
+            </button>
+          </div>
+          <span className="field__hint">
+            Где арт-студия генерирует изображения: через облачный API (по API-ключу) или на этом
+            компьютере через ComfyUI (бесплатно, без интернета).
+          </span>
+        </div>
+
+        {imageSource === 'local' && (
+          <div className="field">
+            <span className="field__label">Адрес сервера ComfyUI</span>
+            <div className="row" style={{ gap: 8 }}>
+              <input
+                className="input"
+                type="text"
+                placeholder="http://127.0.0.1:8188"
+                value={localUrl}
+                onChange={(e) => {
+                  setLocalUrl(e.target.value);
+                  markDirty();
+                }}
+              />
+              <button
+                type="button"
+                className="btn btn--small"
+                disabled={localCheckBusy}
+                onClick={() => void runLocalImagesCheck()}
+              >
+                {localCheckBusy ? 'Проверка…' : 'Проверить соединение'}
+              </button>
+            </div>
+            <span className="field__hint">
+              Сервер должен быть запущен: ярлык «ЗАПУСК_ComfyUI» в папке F:\ComfyUI. Пустое поле —
+              адрес по умолчанию http://127.0.0.1:8188.
+            </span>
+
+            <div className="field" style={{ marginTop: 12 }}>
+              <span className="field__label">Шаги генерации (локально)</span>
+              <input
+                className="input"
+                type="number"
+                min={1}
+                max={50}
+                value={localSteps}
+                onChange={(e) => {
+                  setLocalSteps(e.target.value);
+                  markDirty();
+                }}
+              />
+              <span className="field__hint">
+                4 шага — оптимально для FLUX.1-schnell (быстро и качественно). Больше шагов —
+                медленнее.
+              </span>
+            </div>
+
+            {localCheckError && <p className="status-err">{localCheckError}</p>}
+            {localCheckResult && (
+              <div className="imgmodel-list">
+                <p className="field__hint">
+                  Сервер: {localCheckResult.baseUrl} — соединение установлено
+                  {localCheckResult.version ? `, ComfyUI ${localCheckResult.version}` : ''}
+                  {localCheckResult.device ? `, устройство: ${localCheckResult.device}` : ''}
+                  {localCheckResult.vramTotalMb ? `, видеопамять: ${localCheckResult.vramTotalMb} МБ` : ''}.
+                </p>
+                {!localCheckResult.ggufInstalled && (
+                  <p className="status-err">
+                    На сервере не установлен кастомный узел ComfyUI-GGUF — GGUF-модели не
+                    загружаются. Установите его в папку F:\ComfyUI\ComfyUI\custom_nodes\ComfyUI-GGUF
+                    и перезапустите ComfyUI.
+                  </p>
+                )}
+                {localCheckResult.ggufInstalled && localCheckResult.unets.length === 0 && (
+                  <p className="status-err">
+                    На сервере не найдено ни одной GGUF-модели. Положите файл .gguf в папку
+                    F:\AI GGUF Models\unet и перезапустите ComfyUI.
+                  </p>
+                )}
+                {localCheckResult.ggufInstalled && localCheckResult.unets.length > 0 && (
+                  <>
+                    <p className="field__hint">
+                      Модели: {localCheckResult.unets.join(', ')}
+                      {localCheckResult.clips.length > 0
+                        ? `; текстовые кодировщики: ${localCheckResult.clips.join(', ')}`
+                        : ''}
+                      {localCheckResult.vaes.length > 0 ? `; VAE: ${localCheckResult.vaes.join(', ')}` : ''}.
+                    </p>
+                    {(localCheckResult.clips.length === 0 || localCheckResult.vaes.length === 0) && (
+                      <p className="status-err">
+                        Не хватает текстовых кодировщиков (clip_l, t5xxl) или VAE (ae.safetensors) —
+                        проверьте папки F:\AI GGUF Models\clip и F:\AI GGUF Models\vae.
+                      </p>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* WP15: облачный TTS — модель озвучки и настраиваемый источник (О1). */}
         <div className="field">

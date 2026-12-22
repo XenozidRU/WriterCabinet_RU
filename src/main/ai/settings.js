@@ -102,6 +102,97 @@ function setImportReasoningLevel(value) {
 // тот же паттерн, что у allow_cloud/import_reasoning_level: схема БД не меняется.
 const CLOUD_BASE_KEY = 'settings.cloud_base_url';
 
+// Локальная генерация изображений (22.12.2026, бэклог §11 п.3 — ComfyUI):
+// источник изображений 'cloud' | 'local', адрес сервера ComfyUI, число шагов и
+// необязательное переопределение GGUF-модели. Хранятся в meta — тот же паттерн,
+// что у allow_cloud/cloud_base_url: схема model_config не меняется.
+const IMAGE_SOURCE_KEY = 'settings.image_source';
+const IMAGE_LOCAL_URL_KEY = 'settings.image_local_url';
+const IMAGE_LOCAL_STEPS_KEY = 'settings.image_local_steps';
+const IMAGE_LOCAL_MODEL_KEY = 'settings.image_local_model';
+
+const IMAGE_SOURCES = new Set(['cloud', 'local']);
+
+function metaGet(key) {
+  if (!dbh) return null;
+  try {
+    const row = dbh.prepare('SELECT value FROM meta WHERE key = ?').get(key);
+    return row ? row.value : null;
+  } catch {
+    return null;
+  }
+}
+
+function metaSet(key, value) {
+  requireReady();
+  dbh
+    .prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+    .run(key, String(value));
+}
+
+function metaDelete(key) {
+  requireReady();
+  dbh.prepare('DELETE FROM meta WHERE key = ?').run(key);
+}
+
+/** Источник изображений: 'cloud' (OpenRouter/совместимый API) | 'local' (ComfyUI). */
+function getImageSource() {
+  const v = metaGet(IMAGE_SOURCE_KEY);
+  return IMAGE_SOURCES.has(v) ? v : 'cloud';
+}
+
+function setImageSource(value) {
+  if (!IMAGE_SOURCES.has(value)) throw new Error('Недопустимый источник изображений');
+  metaSet(IMAGE_SOURCE_KEY, value);
+}
+
+/** Адрес сервера ComfyUI (meta; null — значение по умолчанию ai/comfyui.js). */
+function getImageLocalUrl() {
+  const v = metaGet(IMAGE_LOCAL_URL_KEY);
+  const s = v ? String(v).trim() : '';
+  return s || null;
+}
+
+function setImageLocalUrl(value) {
+  const norm = normalizeBaseUrl(value);
+  if (norm == null) {
+    metaDelete(IMAGE_LOCAL_URL_KEY);
+  } else {
+    metaSet(IMAGE_LOCAL_URL_KEY, norm);
+  }
+}
+
+/** Число шагов локальной генерации (meta; по умолчанию 4 — FLUX.1-schnell). */
+function getImageLocalSteps() {
+  const n = Math.round(Number(metaGet(IMAGE_LOCAL_STEPS_KEY)));
+  if (!Number.isFinite(n) || n < 1) return 4;
+  return Math.min(50, n);
+}
+
+function setImageLocalSteps(value) {
+  const n = Math.round(Number(value));
+  if (!Number.isFinite(n) || n < 1 || n > 50) {
+    throw new Error('Число шагов локальной генерации должно быть целым от 1 до 50');
+  }
+  metaSet(IMAGE_LOCAL_STEPS_KEY, String(n));
+}
+
+/** Переопределение GGUF-модели (имя файла в models/unet); null — автоопределение. */
+function getImageLocalModel() {
+  const v = metaGet(IMAGE_LOCAL_MODEL_KEY);
+  const s = v ? String(v).trim() : '';
+  return s || null;
+}
+
+function setImageLocalModel(value) {
+  const s = value == null ? '' : String(value).trim();
+  if (!s) {
+    metaDelete(IMAGE_LOCAL_MODEL_KEY);
+  } else {
+    metaSet(IMAGE_LOCAL_MODEL_KEY, s);
+  }
+}
+
 /** Адрес облачного провайдера (meta; null — значение по умолчанию OpenRouter). */
 function getCloudBaseUrl() {
   if (!dbh) return null;
@@ -158,7 +249,12 @@ function get() {
     // Адрес облачного провайдера хранится в meta (вне model_config).
     cloud_base_url: getCloudBaseUrl(),
     price_tier: row.price_tier,
-    allow_cloud: getAllowCloud()
+    allow_cloud: getAllowCloud(),
+    // Локальная генерация изображений (ComfyUI) — тоже meta.
+    image_source: getImageSource(),
+    image_local_url: getImageLocalUrl(),
+    image_local_steps: getImageLocalSteps(),
+    image_local_model: getImageLocalModel()
   };
 }
 
@@ -199,6 +295,11 @@ function save(data) {
   if (data.allow_cloud !== undefined) setAllowCloud(Boolean(data.allow_cloud));
   // WP-AB: уровень ризонинга импорта — там же, в meta (валидация внутри).
   if (data.import_reasoning_level !== undefined) setImportReasoningLevel(data.import_reasoning_level);
+  // Локальная генерация изображений (ComfyUI) — meta (валидация внутри).
+  if (data.image_source !== undefined) setImageSource(data.image_source);
+  if (data.image_local_url !== undefined) setImageLocalUrl(data.image_local_url);
+  if (data.image_local_steps !== undefined) setImageLocalSteps(data.image_local_steps);
+  if (data.image_local_model !== undefined) setImageLocalModel(data.image_local_model);
   dbh
     .prepare(
       `UPDATE model_config
@@ -331,6 +432,16 @@ module.exports = {
   setImportReasoningLevel,
   getCloudBaseUrl,
   setCloudBaseUrl,
+  // Локальная генерация изображений (ComfyUI).
+  getImageSource,
+  setImageSource,
+  getImageLocalUrl,
+  setImageLocalUrl,
+  getImageLocalSteps,
+  setImageLocalSteps,
+  getImageLocalModel,
+  setImageLocalModel,
+  IMAGE_SOURCES,
   logUsage,
   usageSummary,
   usageAll,

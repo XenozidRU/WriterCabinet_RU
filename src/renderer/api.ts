@@ -997,6 +997,17 @@ export interface AiSettingsConfig {
    * OpenRouter исключается из цепочек выбора провайдеров.
    */
   allow_cloud: boolean;
+  /**
+   * Локальная генерация изображений (22.12.2026, бэклог §11 п.3): источник
+   * 'cloud' (OpenRouter/совместимый API) | 'local' (ComfyUI). Хранится в meta.
+   */
+  image_source: 'cloud' | 'local';
+  /** Адрес сервера ComfyUI (meta; null — http://127.0.0.1:8188). */
+  image_local_url: string | null;
+  /** Число шагов локальной генерации (meta; по умолчанию 4 — FLUX.1-schnell). */
+  image_local_steps: number;
+  /** Переопределение GGUF-модели (имя файла; null — автоопределение). */
+  image_local_model: string | null;
 }
 
 /** Результат ai:settings-get: настройки + состояние шифрования и ключа. */
@@ -2191,13 +2202,34 @@ export interface ImageErrorEvent {
 interface ImagesApi {
   listModels: (opts?: { provider?: string; apiKey?: string; baseUrl?: string }) => Promise<ImageModelInfo[]>;
   setModel: (modelId: string | null) => Promise<unknown>;
-  presets: () => Promise<{ presets: ImageStylePreset[]; ratios: string[]; imageModel: string | null }>;
+  presets: () => Promise<{
+    presets: ImageStylePreset[];
+    ratios: string[];
+    imageModel: string | null;
+    imageSource?: 'cloud' | 'local';
+    imageLocalUrl?: string;
+  }>;
   generate: (req: ImageGenerateRequest) => Promise<{ requestId: string; started: boolean }>;
   cancel: (requestId: string) => Promise<{ stopped: boolean }>;
   improve: (req: { description: string; bookId?: number | null }) => Promise<{ description: string }>;
+  /** Локальная генерация (ComfyUI): проверка соединения + список моделей. */
+  localCheck: (opts?: { baseUrl?: string }) => Promise<LocalImagesCheckResult>;
   onProgress: (callback: (payload: ImageProgressEvent) => void) => () => void;
   onDone: (callback: (payload: ImageDoneEvent) => void) => () => void;
   onError: (callback: (payload: ImageErrorEvent) => void) => () => void;
+}
+
+/** Результат проверки сервера ComfyUI (экран «Модели», секция локальной генерации). */
+export interface LocalImagesCheckResult {
+  baseUrl: string;
+  ok: boolean;
+  version: string | null;
+  device: string | null;
+  vramTotalMb: number | null;
+  ggufInstalled: boolean;
+  unets: string[];
+  clips: string[];
+  vaes: string[];
 }
 
 interface StudioApi {
@@ -2497,7 +2529,17 @@ export const getImagePresets = (): Promise<{
   presets: ImageStylePreset[];
   ratios: string[];
   imageModel: string | null;
+  imageSource?: 'cloud' | 'local';
+  imageLocalUrl?: string;
 }> => requireImages().presets();
+
+/**
+ * Локальная генерация (ComfyUI): проверка соединения и список установленных
+ * на сервере моделей (22.12.2026, бэклог §11 п.3). opts.baseUrl — черновик
+ * адреса из поля UI.
+ */
+export const checkLocalImages = (opts?: { baseUrl?: string }): Promise<LocalImagesCheckResult> =>
+  requireImages().localCheck(opts || {});
 
 /** Запуск генерации (асинхронно: результат — события onImageDone/onImageError). */
 export const generateStudioImage = (req: ImageGenerateRequest): Promise<{ requestId: string; started: boolean }> =>
