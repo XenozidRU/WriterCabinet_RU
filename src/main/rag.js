@@ -8,13 +8,16 @@
 // rag_vec (создаётся при первом эмбеддинге, когда известна размерность).
 //
 // ВАЖНЫЕ НЮАНСЫ sqlite-vec 0.1.x на Windows (проверено, см. ПЛАН §4):
-//  - расширение грузится через load(db) из пакета sqlite-vec (vec0.dll);
+//  - расширение грузится через loadExtension (vec0.dll); в упакованном
+//    приложении путь к DLL обязан быть перемаршрутизирован из app.asar в
+//    app.asar.unpacked (LoadLibrary не читает изнутри asar) — см. remapAsarPath;
 //  - целые числа better-sqlite3 привязывает как real — PK vec0 передаём BigInt;
 //  - KNN-запрос обязан содержать LIMIT (или k = ?);
 //  - у vec0 нет rowid — только явный INTEGER PRIMARY KEY.
 // ============================================================================
 
 const crypto = require('node:crypto');
+const path = require('node:path');
 
 const CHUNK_SIZE = 1200; // знаков
 const CHUNK_OVERLAP = 200;
@@ -24,13 +27,31 @@ let dbh = null;
 let vecOk = false;
 let vecError = null;
 
+/**
+ * Electron asar: в упакованном приложении require.resolve('sqlite-vec-…/vec0.dll')
+ * возвращает путь ВНУТРИ app.asar, а LoadLibrary не может читать DLL изнутри
+ * asar («Не найден указанный модуль»). electron-builder по asarUnpack
+ * распаковывает все .dll в app.asar.unpacked — перемаршрутизируем путь.
+ * В дев-режиме (node_modules на диске) пути нет в строке — не меняем.
+ */
+function remapAsarPath(p) {
+  const sep = path.sep;
+  const asarSeg = `${sep}app.asar${sep}`;
+  if (!p.includes(asarSeg)) return p;
+  return p.split(asarSeg).join(`${sep}app.asar.unpacked${sep}`);
+}
+
+function vecLoadablePath() {
+  const { getLoadablePath } = require('sqlite-vec');
+  return remapAsarPath(getLoadablePath());
+}
+
 function configure({ db }) {
   dbh = db;
   vecOk = false;
   vecError = null;
   try {
-    const { load } = require('sqlite-vec');
-    load(dbh);
+    dbh.loadExtension(vecLoadablePath());
     vecOk = true;
   } catch (e) {
     vecError = e.message;
@@ -380,6 +401,7 @@ module.exports = {
   sweepOrphans,
   search,
   status,
+  remapAsarPath,
   CHUNK_SIZE,
   CHUNK_OVERLAP
 };

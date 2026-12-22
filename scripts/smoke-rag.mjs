@@ -69,6 +69,22 @@ try {
   check('RAG: sqlite-vec загружен (vec0 доступен)', st0.available === true, st0.error || '');
   check('RAG: до индексации размерность не определена', st0.dim === null && st0.chunks === 0);
 
+  // --- 0b. asar: перемаршрутизация пути к vec0.dll (баг упакованной сборки) --
+  // В приложении из asar require.resolve даёт путь внутри app.asar, а
+  // LoadLibrary не читает DLL изнутри asar — путь обязан указывать на
+  // app.asar.unpacked (electron-builder распаковывает **/*.dll туда).
+  {
+    const asarPath = path.join('C:\\', 'x', 'resources', 'app.asar', 'node_modules', 'sqlite-vec-windows-x64', 'vec0.dll');
+    const remapped = rag.remapAsarPath(asarPath);
+    check(
+      'remapAsarPath: app.asar → app.asar.unpacked',
+      remapped.includes(`${path.sep}app.asar.unpacked${path.sep}`) && !remapped.includes(`${path.sep}app.asar${path.sep}`),
+      remapped
+    );
+    const devPath = path.join('C:\\', 'x', 'app', 'node_modules', 'sqlite-vec-windows-x64', 'vec0.dll');
+    check('remapAsarPath: дев-путь (node_modules на диске) не изменён', rag.remapAsarPath(devPath) === devPath);
+  }
+
   // --- 1. chunkText ----------------------------------------------------------
   check('chunkText: пустой текст → пустой список', rag.chunkText('').length === 0 && rag.chunkText(null).length === 0);
   const shortText = 'Короткая сцена. Всё поместилось в один чанк.';
