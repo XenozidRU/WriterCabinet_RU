@@ -3,7 +3,7 @@ import {
   applySceneSync,
   getTree,
   getGenContextPreview,
-  listCharacters,
+  listCharactersForBook,
   listSceneChars,
   listSceneRefs,
   listStyles,
@@ -111,7 +111,8 @@ export default function TextTab({ book, onOpenScene }: TextTabProps) {
   const reload = useCallback(async () => {
     const [t, chars, st] = await Promise.all([
       getTree(book.id),
-      listCharacters(book.id),
+      // '[v9]' Персонажи книги + её серии (участники сцены могут быть серийными).
+      listCharactersForBook(book.id),
       listStyles(book.id)
     ]);
     setTree(t);
@@ -510,9 +511,11 @@ export default function TextTab({ book, onOpenScene }: TextTabProps) {
                     className={`gen__char-chip${charIds.includes(c.id) ? ' gen__char-chip--on' : ''}`}
                     aria-pressed={charIds.includes(c.id)}
                     disabled={streaming}
+                    title={c.series_id != null ? 'Персонаж серии — общий для всех книг цикла' : 'Персонаж книги'}
                     onClick={() => void toggleChar(c.id)}
                   >
                     {c.name}
+                    {c.series_id != null && <span className="gen__char-chip-series">серия</span>}
                   </button>
                 ))}
               </div>

@@ -93,6 +93,14 @@ function requireBook(id) {
   return b.id;
 }
 
+// '[v9] Серийная база знаний': проверка серии (серийные сущности живут в
+// той же таблице character, но с series_id вместо book_id).
+function requireSeries(id) {
+  const s = dbh.prepare('SELECT id FROM series WHERE id = ?').get(Number(id));
+  if (!s) throw new Error('Серия не найдена');
+  return s.id;
+}
+
 function touchBook(bookId) {
   if (!bookId) return;
   // Триггер trg_book_touch сам обновит updated_at при любом UPDATE книги.
@@ -128,7 +136,7 @@ function dropImageAsset(imageId) {
 // --- Персонажи (ТЗ 5.1.4) ------------------------------------------------------
 
 const CHARACTER_SELECT = `
-  SELECT c.id, c.book_id, c.name, c.role, c.bio, c.portrait_image_id, c.voice_id,
+  SELECT c.id, c.book_id, c.series_id, c.name, c.role, c.bio, c.portrait_image_id, c.voice_id,
          COALESCE(v.name, '') AS voice_name,
          c.sort_order,
          c.created_at, c.updated_at,
@@ -156,6 +164,36 @@ function listCharacters(bookId) {
     .map(characterView);
 }
 
+/** '[v9]' Список ПЕРСОНАЖЕЙ СЕРИИ (series_id) — для вкладки в режиме «Серия». */
+function listSeriesCharacters(seriesId) {
+  requireReady();
+  const sid = requireSeries(seriesId);
+  return dbh
+    .prepare(`${CHARACTER_SELECT} WHERE c.series_id = ? ORDER BY c.sort_order ASC, c.id ASC`)
+    .all(sid)
+    .map(characterView);
+}
+
+/**
+ * '[v9]' Персонажи, доступные книге: её собственные + персонажи её серии
+ * (книжные первыми). Для чипов участников сцены, автодополнения #персонаж
+ * и списков выбора. book_id/series_id позволяют отличить область.
+ */
+function listCharactersForBook(bookId) {
+  requireReady();
+  const bid = requireBook(bookId);
+  return dbh
+    .prepare(
+      `${CHARACTER_SELECT}
+        WHERE c.book_id = ?
+           OR (c.series_id = (SELECT series_id FROM book WHERE id = ?)
+               AND (SELECT series_id FROM book WHERE id = ?) IS NOT NULL)
+        ORDER BY (c.book_id IS NOT NULL) DESC, c.sort_order ASC, c.id ASC`
+    )
+    .all(bid, bid, bid)
+    .map(characterView);
+}
+
 /** Новый персонаж: имя по умолчанию «Персонаж N» (автонумерация, как WP3). */
 function createCharacter(bookId, name) {
   requireReady();
@@ -171,6 +209,23 @@ function createCharacter(bookId, name) {
     .prepare('INSERT INTO character (book_id, name, sort_order) VALUES (?, ?, ?)')
     .run(id, n ?? `Персонаж ${count + 1}`, nextOrder).lastInsertRowid;
   touchBook(id);
+  return getCharacter(newId);
+}
+
+/** '[v9]' Новый персонаж СЕРИИ (виден во всех книгах серии). */
+function createSeriesCharacter(seriesId, name) {
+  requireReady();
+  const sid = requireSeries(seriesId);
+  const n = name !== undefined && name !== null && String(name).trim() !== ''
+    ? cleanName(name, 'Имя персонажа')
+    : null;
+  const count = dbh.prepare('SELECT COUNT(*) AS n FROM character WHERE series_id = ?').get(sid).n;
+  const nextOrder = dbh
+    .prepare('SELECT COALESCE(MAX(sort_order), -1) + 1 AS n FROM character WHERE series_id = ?')
+    .get(sid).n;
+  const newId = dbh
+    .prepare('INSERT INTO character (series_id, name, sort_order) VALUES (?, ?, ?)')
+    .run(sid, n ?? `Персонаж ${count + 1}`, nextOrder).lastInsertRowid;
   return getCharacter(newId);
 }
 
@@ -350,7 +405,7 @@ function deleteAttribute(id) {
 // --- Связи персонажей (ТЗ 5.1.4) -------------------------------------------------
 
 const RELATION_SELECT = `
-  SELECT r.id, r.book_id, r.from_char_id, r.to_char_id,
+  SELECT r.id, r.book_id, r.series_id, r.from_char_id, r.to_char_id,
          cf.name AS from_name, ct.name AS to_name,
          r.type, r.label, r.color, r.created_at
     FROM relationship r
@@ -370,18 +425,40 @@ function listRelationships(bookId) {
     .map(relationshipView);
 }
 
+/** '[v9]' Все связи СЕРИИ (для списка у серийных персонажей). */
+function listSeriesRelationships(seriesId) {
+  requireReady();
+  const sid = requireSeries(seriesId);
+  return dbh
+    .prepare(`${RELATION_SELECT} WHERE r.series_id = ? ORDER BY r.id ASC`)
+    .all(sid)
+    .map(relationshipView);
+}
+
 /** Связи персонажа (в обе стороны), с именем «другой» стороны. */
 function listCharacterRelationships(characterId) {
   requireReady();
-  const chr = dbh.prepare('SELECT id, book_id FROM character WHERE id = ?').get(Number(characterId));
+  const chr = dbh
+    .prepare('SELECT id, book_id, series_id FROM character WHERE id = ?')
+    .get(Number(characterId));
   if (!chr) throw new Error('Персонаж не найден');
-  const rows = dbh
-    .prepare(
-      `${RELATION_SELECT}
-        WHERE r.book_id = ? AND (r.from_char_id = ? OR r.to_char_id = ?)
-        ORDER BY r.id ASC`
-    )
-    .all(chr.book_id, chr.id, chr.id);
+  // '[v9]' Область персонажа: книжные связи — по book_id, серийные — по series_id.
+  const rows =
+    chr.series_id != null
+      ? dbh
+          .prepare(
+            `${RELATION_SELECT}
+              WHERE r.series_id = ? AND (r.from_char_id = ? OR r.to_char_id = ?)
+              ORDER BY r.id ASC`
+          )
+          .all(chr.series_id, chr.id, chr.id)
+      : dbh
+          .prepare(
+            `${RELATION_SELECT}
+              WHERE r.book_id = ? AND (r.from_char_id = ? OR r.to_char_id = ?)
+              ORDER BY r.id ASC`
+          )
+          .all(chr.book_id, chr.id, chr.id);
   return rows.map((r) => ({
     ...r,
     other_name: r.from_char_id === chr.id ? r.to_name : r.from_name,
@@ -391,26 +468,42 @@ function listCharacterRelationships(characterId) {
 
 /**
  * Новая связь A→B. Проверки до записи в БД (триггер — страховка):
- * персонажи существуют и принадлежат книге, это разные персонажи,
- * связи между ними ещё нет (в любую сторону).
+ * персонажи существуют и принадлежат области (книге ИЛИ серии), это разные
+ * персонажи, связи между ними ещё нет (в любую сторону).
+ * '[v9]' Область задаётся bookId или seriesId (ровно одно). Смешанные связи
+ * (книга↔серия) вне MVP: оба персонажа должны быть из одной области.
  */
-function createRelationship({ bookId, fromId, toId, color = 'neutral', type = '', label = '' }) {
+function createRelationship({ bookId = null, seriesId = null, fromId, toId, color = 'neutral', type = '', label = '' }) {
   requireReady();
-  const id = requireBook(bookId);
   const from = Number(fromId);
   const to = Number(toId);
   if (!from || !to) throw new Error('Выберите оба персонажа');
   if (from === to) throw new Error('Персонаж не может быть связан сам с собой');
 
-  const a = dbh.prepare('SELECT id FROM character WHERE id = ? AND book_id = ?').get(from, id);
-  const b = dbh.prepare('SELECT id FROM character WHERE id = ? AND book_id = ?').get(to, id);
-  if (!a || !b) throw new Error('Персонаж не найден в этой книге');
+  let scopeCol, scopeId, scopeName;
+  if (bookId != null && seriesId != null) {
+    throw new Error('Связь не может относиться и к книге, и к серии одновременно');
+  } else if (bookId != null) {
+    scopeCol = 'book_id';
+    scopeId = requireBook(bookId);
+    scopeName = 'книге';
+  } else if (seriesId != null) {
+    scopeCol = 'series_id';
+    scopeId = requireSeries(seriesId);
+    scopeName = 'серии';
+  } else {
+    throw new Error('Не задана область связи (книга или серия)');
+  }
+
+  const a = dbh.prepare(`SELECT id FROM character WHERE id = ? AND ${scopeCol} = ?`).get(from, scopeId);
+  const b = dbh.prepare(`SELECT id FROM character WHERE id = ? AND ${scopeCol} = ?`).get(to, scopeId);
+  if (!a || !b) throw new Error(`Персонаж не найден в этой ${scopeName}`);
 
   const existing = dbh
     .prepare(
-      'SELECT id FROM relationship WHERE book_id = ? AND ((from_char_id = ? AND to_char_id = ?) OR (from_char_id = ? AND to_char_id = ?))'
+      `SELECT id FROM relationship WHERE ${scopeCol} = ? AND ((from_char_id = ? AND to_char_id = ?) OR (from_char_id = ? AND to_char_id = ?))`
     )
-    .get(id, from, to, to, from);
+    .get(scopeId, from, to, to, from);
   if (existing) throw new Error('Связь между этими персонажами уже существует');
 
   const colorKey = String(color ?? '').trim() || 'neutral';
@@ -418,10 +511,10 @@ function createRelationship({ bookId, fromId, toId, color = 'neutral', type = ''
 
   const newId = dbh
     .prepare(
-      'INSERT INTO relationship (book_id, from_char_id, to_char_id, type, label, color) VALUES (?, ?, ?, ?, ?, ?)'
+      `INSERT INTO relationship (${scopeCol}, from_char_id, to_char_id, type, label, color) VALUES (?, ?, ?, ?, ?, ?)`
     )
-    .run(id, from, to, optionalName(type, 'Тип связи'), optionalName(label, 'Подпись связи'), colorKey).lastInsertRowid;
-  touchBook(id);
+    .run(scopeId, from, to, optionalName(type, 'Тип связи'), optionalName(label, 'Подпись связи'), colorKey).lastInsertRowid;
+  if (bookId != null) touchBook(scopeId);
   return dbh.prepare(`${RELATION_SELECT} WHERE r.id = ?`).get(newId);
 }
 
@@ -444,6 +537,10 @@ function registerIpc(ipcMain) {
   ipcMain.handle('char:delete', (_e, id) => deleteCharacter(id));
   ipcMain.handle('char:pick-portrait', (_e, characterId) => pickPortrait(characterId));
   ipcMain.handle('char:remove-portrait', (_e, characterId) => removePortrait(characterId));
+  // '[v9] Серийная база знаний'
+  ipcMain.handle('char:list-series', (_e, seriesId) => listSeriesCharacters(seriesId));
+  ipcMain.handle('char:create-series', (_e, seriesId, name) => createSeriesCharacter(seriesId, name));
+  ipcMain.handle('char:list-for-book', (_e, bookId) => listCharactersForBook(bookId));
 
   // Атрибуты
   ipcMain.handle('attr:list', (_e, characterId) => listAttributes(characterId));
@@ -453,6 +550,7 @@ function registerIpc(ipcMain) {
 
   // Связи
   ipcMain.handle('rel:list', (_e, bookId) => listRelationships(bookId));
+  ipcMain.handle('rel:list-series', (_e, seriesId) => listSeriesRelationships(seriesId));
   ipcMain.handle('rel:for-character', (_e, characterId) => listCharacterRelationships(characterId));
   ipcMain.handle('rel:create', (_e, data) => createRelationship(data));
   ipcMain.handle('rel:delete', (_e, id) => deleteRelationship(id));
@@ -463,8 +561,11 @@ module.exports = {
   registerIpc,
   RELATION_COLORS,
   listCharacters,
+  listSeriesCharacters,
+  listCharactersForBook,
   getCharacter,
   createCharacter,
+  createSeriesCharacter,
   updateCharacter,
   deleteCharacter,
   pickPortrait,
@@ -475,6 +576,7 @@ module.exports = {
   updateAttribute,
   deleteAttribute,
   listRelationships,
+  listSeriesRelationships,
   listCharacterRelationships,
   createRelationship,
   deleteRelationship

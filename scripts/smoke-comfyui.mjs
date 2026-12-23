@@ -508,7 +508,7 @@ async function main() {
   // === E. Настройки =========================================================
   dbMod.init(tmpDir);
   handle = dbMod.handle();
-  check('Схема: user_version = 8', handle.pragma('user_version', { simple: true }) === 8);
+  check('Схема: user_version = 9', handle.pragma('user_version', { simple: true }) === 9);
   settings.configure({ db: handle });
 
   check('Настройки: дефолты (cloud / null / 4 / null)',

@@ -16,6 +16,7 @@ contextBridge.exposeInMainWorld('api', {
     createSeries: (name) => ipcRenderer.invoke('series:create', name),
     renameSeries: (id, name) => ipcRenderer.invoke('series:rename', id, name),
     deleteSeries: (id) => ipcRenderer.invoke('series:delete', id),
+    seriesStats: (id) => ipcRenderer.invoke('series:stats', id),
     createBook: (data) => ipcRenderer.invoke('book:create', data),
     renameBook: (id, title) => ipcRenderer.invoke('book:rename', id, title),
     moveBook: (id, seriesId) => ipcRenderer.invoke('book:move', id, seriesId),
@@ -35,6 +36,9 @@ contextBridge.exposeInMainWorld('api', {
     updatePlotline: (id, name, description) => ipcRenderer.invoke('plotline:update', id, name, description),
     deletePlotline: (id) => ipcRenderer.invoke('plotline:delete', id),
     reorderPlotlines: (bookId, orderedIds) => ipcRenderer.invoke('plotline:reorder', bookId, orderedIds),
+    // '[v9] Серийная база знаний': сюжетные линии серии.
+    listSeriesPlotlines: (seriesId) => ipcRenderer.invoke('plotline:list-series', seriesId),
+    createSeriesPlotline: (seriesId, name, description) => ipcRenderer.invoke('plotline:create-series', seriesId, name, description),
     createAct: (plotlineId, name) => ipcRenderer.invoke('act:create', plotlineId, name),
     updateAct: (id, name) => ipcRenderer.invoke('act:update', id, name),
     deleteAct: (id) => ipcRenderer.invoke('act:delete', id),
@@ -78,7 +82,12 @@ contextBridge.exposeInMainWorld('api', {
     reorderElements: (bookId, orderedIds) => ipcRenderer.invoke('element:reorder', bookId, orderedIds),
     deleteElement: (id) => ipcRenderer.invoke('element:delete', id),
     pickImage: (elementId) => ipcRenderer.invoke('element:pick-image', elementId),
-    removeImage: (elementId) => ipcRenderer.invoke('element:remove-image', elementId)
+    removeImage: (elementId) => ipcRenderer.invoke('element:remove-image', elementId),
+    // '[v9] Серийная база знаний': мир серии.
+    getSeries: (seriesId) => ipcRenderer.invoke('world:get-series', seriesId),
+    createSeriesCategory: (seriesId, name) => ipcRenderer.invoke('category:create-series', seriesId, name),
+    createSeriesElement: (seriesId, categoryId) => ipcRenderer.invoke('element:create-series', seriesId, categoryId),
+    reorderSeriesElements: (seriesId, orderedIds) => ipcRenderer.invoke('element:reorder-series', seriesId, orderedIds)
   },
   // WP4 (ТЗ 5.1.4): персонажи, атрибуты, связи.
   characters: {
@@ -95,7 +104,12 @@ contextBridge.exposeInMainWorld('api', {
     listRelationships: (bookId) => ipcRenderer.invoke('rel:list', bookId),
     relationshipsOf: (characterId) => ipcRenderer.invoke('rel:for-character', characterId),
     createRelationship: (data) => ipcRenderer.invoke('rel:create', data),
-    deleteRelationship: (id) => ipcRenderer.invoke('rel:delete', id)
+    deleteRelationship: (id) => ipcRenderer.invoke('rel:delete', id),
+    // '[v9] Серийная база знаний': персонажи и связи серии.
+    listSeries: (seriesId) => ipcRenderer.invoke('char:list-series', seriesId),
+    createSeries: (seriesId, name) => ipcRenderer.invoke('char:create-series', seriesId, name),
+    listForBook: (bookId) => ipcRenderer.invoke('char:list-for-book', bookId),
+    listSeriesRelationships: (seriesId) => ipcRenderer.invoke('rel:list-series', seriesId)
   },
   // WP5 (ТЗ 4.3, 5.1.10): ИИ-чат + RAG. Соединения и ключи, чаты и история,
   // стриминг ответов, вставка в сцену, статус/переиндексация RAG.

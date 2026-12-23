@@ -470,6 +470,15 @@ code {
   margin: 0 0 14px;
 }
 
+/* '[v9]' Предупреждение о серийных сущностях, удаляемых вместе с серией. */
+.confirm-text--warn {
+  color: #92400e;
+}
+
+:root[data-theme='dark'] .confirm-text--warn {
+  color: #fcd34d;
+}
+
 .row--end {
   justify-content: flex-end;
 }
@@ -963,6 +972,15 @@ code {
 .structure__hint {
   color: var(--muted);
   font-size: 12px;
+}
+
+/* '[v9] Серийная база знаний': блок сквозных сюжетных линий серии. */
+.structure-series {
+  margin-bottom: 14px;
+}
+
+.structure-series .rel-row {
+  margin-top: 6px;
 }
 
 /* --- Дерево структуры --- */
@@ -3131,6 +3149,15 @@ code {
   background: var(--accent);
   border-color: var(--accent);
   color: #fff;
+}
+
+/* '[v9]' Метка серийного персонажа на чипе участника сцены. */
+.gen__char-chip-series {
+  margin-left: 5px;
+  font-size: 10px;
+  opacity: 0.75;
+  border-left: 1px solid currentColor;
+  padding-left: 5px;
 }
 
 .gen__ctx-info {

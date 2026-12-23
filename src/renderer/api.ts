@@ -35,6 +35,15 @@ export interface SeriesView {
   book_count: number;
 }
 
+/** '[v9]' Счётчики серийных сущностей (для диалога удаления серии). */
+export interface SeriesStats {
+  characters: number;
+  categories: number;
+  elements: number;
+  plotlines: number;
+  relationships: number;
+}
+
 export interface BookView {
   id: number;
   title: string;
@@ -58,6 +67,8 @@ interface LibraryApi {
   createSeries: (name: string) => Promise<SeriesView>;
   renameSeries: (id: number, name: string) => Promise<SeriesView>;
   deleteSeries: (id: number) => Promise<void>;
+  /** '[v9]' Счётчики серийных сущностей (для диалога удаления серии). */
+  seriesStats: (id: number) => Promise<SeriesStats>;
   createBook: (data: { title: string; seriesId: number | null }) => Promise<BookView>;
   renameBook: (id: number, title: string) => Promise<BookView>;
   moveBook: (id: number, seriesId: number | null) => Promise<BookView>;
@@ -99,7 +110,9 @@ export interface ConceptView {
 
 export interface WorldCategoryView {
   id: number;
-  book_id: number;
+  /** '[v9]' Ровно одна область: книга ИЛИ серия. */
+  book_id: number | null;
+  series_id: number | null;
   name: string;
   sort_order: number;
   element_count: number;
@@ -107,7 +120,9 @@ export interface WorldCategoryView {
 
 export interface WorldElementView {
   id: number;
-  book_id: number;
+  /** '[v9]' Ровно одна область: книга ИЛИ серия. */
+  book_id: number | null;
+  series_id: number | null;
   category_id: number | null;
   category_name: string | null;
   title: string;
@@ -127,7 +142,10 @@ export interface WorldData {
 
 export interface CharacterView {
   id: number;
-  book_id: number;
+  /** '[v9]' Ровно одна область: книга ИЛИ серия (серийный персонаж виден
+   * во всех книгах серии и попадает в их контекст ИИ). */
+  book_id: number | null;
+  series_id: number | null;
   name: string;
   role: string;
   bio: string;
@@ -155,7 +173,9 @@ export interface AttributeView {
 
 export interface RelationshipView {
   id: number;
-  book_id: number;
+  /** '[v9]' Ровно одна область: книга ИЛИ серия. */
+  book_id: number | null;
+  series_id: number | null;
   from_char_id: number;
   to_char_id: number;
   from_name: string;
@@ -217,6 +237,11 @@ interface WorldApi {
   deleteElement: (id: number) => Promise<void>;
   pickImage: (elementId: number) => Promise<{ imageId: number; dataUrl: string } | null>;
   removeImage: (elementId: number) => Promise<WorldElementView>;
+  // '[v9] Серийная база знаний': мир серии.
+  getSeries: (seriesId: number) => Promise<WorldData>;
+  createSeriesCategory: (seriesId: number, name: string) => Promise<WorldCategoryView>;
+  createSeriesElement: (seriesId: number, categoryId: number | null) => Promise<WorldElementView>;
+  reorderSeriesElements: (seriesId: number, orderedIds: number[]) => Promise<void>;
 }
 
 interface CharactersApi {
@@ -236,7 +261,8 @@ interface CharactersApi {
   listRelationships: (bookId: number) => Promise<RelationshipView[]>;
   relationshipsOf: (characterId: number) => Promise<CharacterRelationshipView[]>;
   createRelationship: (data: {
-    bookId: number;
+    bookId?: number;
+    seriesId?: number;
     fromId: number;
     toId: number;
     color?: string;
@@ -244,6 +270,11 @@ interface CharactersApi {
     label?: string;
   }) => Promise<RelationshipView>;
   deleteRelationship: (id: number) => Promise<void>;
+  // '[v9] Серийная база знаний': персонажи и связи серии.
+  listSeries: (seriesId: number) => Promise<CharacterView[]>;
+  createSeries: (seriesId: number, name?: string) => Promise<CharacterView>;
+  listForBook: (bookId: number) => Promise<CharacterView[]>;
+  listSeriesRelationships: (seriesId: number) => Promise<RelationshipView[]>;
 }
 
 interface VoicesApi {
@@ -336,6 +367,9 @@ export const renameSeries = (id: number, name: string): Promise<SeriesView> =>
   requireLibrary().renameSeries(id, name);
 
 export const deleteSeries = (id: number): Promise<void> => requireLibrary().deleteSeries(id);
+
+/** '[v9]' Счётчики серийных сущностей для диалога удаления серии. */
+export const seriesStats = (id: number): Promise<SeriesStats> => requireLibrary().seriesStats(id);
 
 export const createBook = (data: { title: string; seriesId: number | null }): Promise<BookView> =>
   requireLibrary().createBook(data);
@@ -434,6 +468,15 @@ export interface PlotlineLeaf {
   acts: ActLeaf[];
 }
 
+/** '[v9]' Сюжетная линия серии (без актов — сквозная линия цикла). */
+export interface SeriesPlotlineView {
+  id: number;
+  series_id: number;
+  name: string;
+  description: string | null;
+  sort_order: number;
+}
+
 export interface StructureTree {
   plotlines: PlotlineLeaf[];
 }
@@ -461,6 +504,9 @@ interface StructureApi {
   updatePlotline: (id: number, name: string, description: string) => Promise<PlotlineLeaf>;
   deletePlotline: (id: number) => Promise<void>;
   reorderPlotlines: (bookId: number, orderedIds: number[]) => Promise<void>;
+  // '[v9] Серийная база знаний': сюжетные линии серии.
+  listSeriesPlotlines: (seriesId: number) => Promise<SeriesPlotlineView[]>;
+  createSeriesPlotline: (seriesId: number, name: string, description: string) => Promise<SeriesPlotlineView>;
   createAct: (plotlineId: number, name: string) => Promise<ActLeaf>;
   updateAct: (id: number, name: string) => Promise<ActLeaf>;
   deleteAct: (id: number) => Promise<void>;
@@ -505,6 +551,16 @@ export const deletePlotline = (id: number): Promise<void> => requireStructure().
 
 export const reorderPlotlines = (bookId: number, orderedIds: number[]): Promise<void> =>
   requireStructure().reorderPlotlines(bookId, orderedIds);
+
+// '[v9] Серийная база знаний': сюжетные линии серии.
+export const listSeriesPlotlines = (seriesId: number): Promise<SeriesPlotlineView[]> =>
+  requireStructure().listSeriesPlotlines(seriesId);
+
+export const createSeriesPlotline = (
+  seriesId: number,
+  name = '',
+  description = ''
+): Promise<SeriesPlotlineView> => requireStructure().createSeriesPlotline(seriesId, name, description);
 
 export const createAct = (plotlineId: number, name = ''): Promise<ActLeaf> =>
   requireStructure().createAct(plotlineId, name);
@@ -645,6 +701,20 @@ export const pickWorldElementImage = (
 export const removeWorldElementImage = (elementId: number): Promise<WorldElementView> =>
   requireWorld().removeImage(elementId);
 
+// '[v9] Серийная база знаний': мир серии.
+export const getSeriesWorld = (seriesId: number): Promise<WorldData> => requireWorld().getSeries(seriesId);
+
+export const createSeriesWorldCategory = (seriesId: number, name: string): Promise<WorldCategoryView> =>
+  requireWorld().createSeriesCategory(seriesId, name);
+
+export const createSeriesWorldElement = (
+  seriesId: number,
+  categoryId: number | null
+): Promise<WorldElementView> => requireWorld().createSeriesElement(seriesId, categoryId);
+
+export const reorderSeriesWorldElements = (seriesId: number, orderedIds: number[]): Promise<void> =>
+  requireWorld().reorderSeriesElements(seriesId, orderedIds);
+
 function requireCharacters(): CharactersApi {
   if (!api) throw new Error('Персонажи недоступны: приложение запущено вне Electron');
   return api.characters;
@@ -693,7 +763,8 @@ export const listCharacterRelationships = (characterId: number): Promise<Charact
   requireCharacters().relationshipsOf(characterId);
 
 export const createRelationship = (data: {
-  bookId: number;
+  bookId?: number;
+  seriesId?: number;
   fromId: number;
   toId: number;
   color?: string;
@@ -703,6 +774,20 @@ export const createRelationship = (data: {
 
 export const deleteRelationship = (id: number): Promise<void> =>
   requireCharacters().deleteRelationship(id);
+
+// '[v9] Серийная база знаний': персонажи и связи серии.
+export const listSeriesCharacters = (seriesId: number): Promise<CharacterView[]> =>
+  requireCharacters().listSeries(seriesId);
+
+export const createSeriesCharacter = (seriesId: number, name?: string): Promise<CharacterView> =>
+  requireCharacters().createSeries(seriesId, name);
+
+/** '[v9]' Персонажи книги + персонажи её серии (книжные первыми). */
+export const listCharactersForBook = (bookId: number): Promise<CharacterView[]> =>
+  requireCharacters().listForBook(bookId);
+
+export const listSeriesRelationships = (seriesId: number): Promise<RelationshipView[]> =>
+  requireCharacters().listSeriesRelationships(seriesId);
 
 // --- WP16 фазы 3: голоса озвучки (ТЗ 5.3) ---
 

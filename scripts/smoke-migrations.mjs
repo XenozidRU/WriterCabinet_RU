@@ -17,10 +17,10 @@
 //      инверсия миграций v1→v2/v3→v4/v5 из src/main/migrations.js;
 //      user_version=1, meta.schema_version='1'; добавляет две строки-маркера.
 //   3. Вызывает НАСТОЯЩИЙ db.init(userDataDir) — реальный код-путь запуска
-//      приложения: обнаружение user_version<8 → backups.createMigrationBackup
+//      приложения: обнаружение user_version<9 → backups.createMigrationBackup
 //      (VACUUM INTO + копия assets + запись в таблицу backup) → миграции
-//      v1→v2→v3→v4→v5→v6→v7→v8 в одной транзакции каждая.
-//   4. Проверяет: user_version=8 и meta.schema_version='8'; PRAGMA
+//      v1→v2→v3→v4→v5→v6→v7→v8→v9 в одной транзакции каждая.
+//   4. Проверяет: user_version=9 и meta.schema_version='9'; PRAGMA
 //      integrity_check; сохранность данных (счётчики строк до/после, строки-
 //      маркеры, модель-конфиг); новые CHECK'ы пропускают 'openai'/'import'/
 //      'image_generation'/'tts'/'narration'/'comfyui'; таблицы аудио и
@@ -239,8 +239,8 @@ function main() {
   const dbh2 = db.handle();
 
   // 4. Проверки после миграции.
-  check('user_version=8 и meta.schema_version=8',
-    status.userVersion === 8 && status.schemaVersion === '8',
+  check('user_version=9 и meta.schema_version=9',
+    status.userVersion === 9 && status.schemaVersion === '9',
     `userVersion=${status.userVersion}, meta=${status.schemaVersion}`);
   check('PRAGMA integrity_check — ok', dbh2.pragma('integrity_check', { simple: true }) === 'ok');
 
@@ -373,9 +373,9 @@ function main() {
 
   // Идемпотентность: runMigrations-guard в этом же процессе.
   const migrations = require('../src/main/migrations.js');
-  const guard = migrations.runMigrations(dbh2, { toVersion: 8 });
-  check('runMigrations-guard: повторный вызов на v8 ничего не мигрирует',
-    guard.migrated === false && guard.from === 8 && guard.to === 8, JSON.stringify(guard));
+  const guard = migrations.runMigrations(dbh2, { toVersion: 9 });
+  check('runMigrations-guard: повторный вызов на v9 ничего не мигрирует',
+    guard.migrated === false && guard.from === 9 && guard.to === 9, JSON.stringify(guard));
 
   dbh2.close();
 
@@ -395,8 +395,8 @@ function main() {
   } catch (e) {
     second = { error: e.message };
   }
-  check('повторный запуск (отдельный процесс): БД уже v8, без миграций',
-    second && second.userVersion === 8 && second.schemaVersion === '8',
+  check('повторный запуск (отдельный процесс): БД уже v9, без миграций',
+    second && second.userVersion === 9 && second.schemaVersion === '9',
     second ? JSON.stringify(second) : 'не удалось запустить');
   const dbh3 = new Database(copyDb, { readonly: true });
   const backupCountAfter = dbh3.prepare("SELECT COUNT(*) AS c FROM backup WHERE kind='auto' AND path LIKE '%migration-1to2-%'").get().c;

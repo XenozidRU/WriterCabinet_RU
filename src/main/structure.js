@@ -82,6 +82,11 @@ function getBook(id) {
   return dbh.prepare('SELECT id FROM book WHERE id = ?').get(Number(id)) ?? null;
 }
 
+// '[v9] Серийная база знаний': проверка серии.
+function getSeries(id) {
+  return dbh.prepare('SELECT id FROM series WHERE id = ?').get(Number(id)) ?? null;
+}
+
 function touchBook(bookId) {
   if (!bookId) return;
   // Триггер trg_book_touch сам обновит updated_at при любом UPDATE книги.
@@ -265,6 +270,34 @@ function deletePlotline(id) {
   // Каскад: акты → главы → сцены → версии; ключевые точки этой линии.
   dbh.prepare('DELETE FROM plotline WHERE id = ?').run(pid);
   touchBook(row.book_id);
+}
+
+// --- '[v9] Серийная база знаний: сюжетные линии серии ------------------------------
+// Серийная линия не имеет актов/глав/сцен (это сквозная линия цикла): только
+// название + описание. Попадает в контекст ИИ всех книг серии.
+
+function listSeriesPlotlines(seriesId) {
+  requireReady();
+  const sid = Number(seriesId);
+  if (!getSeries(sid)) throw new Error('Серия не найдена');
+  return dbh
+    .prepare('SELECT id, series_id, name, description, sort_order FROM plotline WHERE series_id = ? ORDER BY sort_order, id')
+    .all(sid);
+}
+
+function createSeriesPlotline(seriesId, name, description) {
+  requireReady();
+  const sid = Number(seriesId);
+  if (!getSeries(sid)) throw new Error('Серия не найдена');
+  const count = dbh.prepare('SELECT COUNT(*) AS c FROM plotline WHERE series_id = ?').get(sid).c;
+  const title = optionalName(name, 'Сюжетная линия серии') || `Линия ${count + 1}`;
+  const desc = cleanText(description, 'Описание');
+  const info = dbh
+    .prepare('INSERT INTO plotline (series_id, name, description, sort_order) VALUES (?, ?, ?, ?)')
+    .run(sid, title, desc, nextSortOrder('plotline', 'series_id', sid));
+  return dbh
+    .prepare('SELECT id, series_id, name, description, sort_order FROM plotline WHERE id = ?')
+    .get(info.lastInsertRowid);
 }
 
 // --- Акты ------------------------------------------------------------------------
@@ -671,6 +704,12 @@ function registerIpc(ipcMain) {
   ipcMain.handle('plotline:delete', (_e, id) => deletePlotline(id));
   ipcMain.handle('plotline:reorder', (_e, bookId, orderedIds) => reorderItems('plotline', bookId, orderedIds));
 
+  // '[v9] Серийная база знаний': сюжетные линии серии.
+  ipcMain.handle('plotline:list-series', (_e, seriesId) => listSeriesPlotlines(seriesId));
+  ipcMain.handle('plotline:create-series', (_e, seriesId, name, description) =>
+    createSeriesPlotline(seriesId, name, description)
+  );
+
   ipcMain.handle('act:create', (_e, plotlineId, name) => createAct(plotlineId, name));
   ipcMain.handle('act:update', (_e, id, name) => updateAct(id, name));
   ipcMain.handle('act:delete', (_e, id) => deleteAct(id));
@@ -712,6 +751,8 @@ module.exports = {
   createPlotline,
   updatePlotline,
   deletePlotline,
+  listSeriesPlotlines,
+  createSeriesPlotline,
   createAct,
   updateAct,
   deleteAct,

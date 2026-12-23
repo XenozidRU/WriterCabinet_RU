@@ -89,6 +89,13 @@ function requireBook(id) {
   return b.id;
 }
 
+// '[v9] Серийная база знаний': проверка серии.
+function requireSeries(id) {
+  const s = dbh.prepare('SELECT id FROM series WHERE id = ?').get(Number(id));
+  if (!s) throw new Error('Серия не найдена');
+  return s.id;
+}
+
 function touchBook(bookId) {
   if (!bookId) return;
   // Триггер trg_book_touch сам обновит updated_at при любом UPDATE книги.
@@ -186,13 +193,28 @@ function categoryView(row) {
 function listCategories(bookId) {
   return dbh
     .prepare(
-      `SELECT c.id, c.book_id, c.name, c.sort_order,
+      `SELECT c.id, c.book_id, c.series_id, c.name, c.sort_order,
               (SELECT COUNT(*) FROM world_element e WHERE e.category_id = c.id) AS element_count
          FROM world_category c
         WHERE c.book_id = ?
         ORDER BY c.sort_order ASC, c.name ASC`
     )
     .all(bookId)
+    .map(categoryView);
+}
+
+/** '[v9]' Категории СЕРИИ. */
+function listSeriesCategories(seriesId) {
+  const sid = requireSeries(seriesId);
+  return dbh
+    .prepare(
+      `SELECT c.id, c.book_id, c.series_id, c.name, c.sort_order,
+              (SELECT COUNT(*) FROM world_element e WHERE e.category_id = c.id) AS element_count
+         FROM world_category c
+        WHERE c.series_id = ?
+        ORDER BY c.sort_order ASC, c.name ASC`
+    )
+    .all(sid)
     .map(categoryView);
 }
 
@@ -210,6 +232,20 @@ function createCategory(bookId, name) {
   return listCategories(id).find((c) => c.id === newId);
 }
 
+/** '[v9]' Новая категория СЕРИИ. */
+function createSeriesCategory(seriesId, name) {
+  requireReady();
+  const sid = requireSeries(seriesId);
+  const n = cleanName(name, 'Категория');
+  const next = dbh
+    .prepare('SELECT COALESCE(MAX(sort_order), -1) + 1 AS n FROM world_category WHERE series_id = ?')
+    .get(sid).n;
+  const newId = dbh
+    .prepare('INSERT INTO world_category (series_id, name, sort_order) VALUES (?, ?, ?)')
+    .run(sid, n, next).lastInsertRowid;
+  return listSeriesCategories(sid).find((c) => c.id === newId);
+}
+
 function renameCategory(id, name) {
   requireReady();
   const row = dbh.prepare('SELECT * FROM world_category WHERE id = ?').get(Number(id));
@@ -219,7 +255,7 @@ function renameCategory(id, name) {
   touchBook(row.book_id);
   return categoryView(
     dbh.prepare(
-      `SELECT c.id, c.book_id, c.name, c.sort_order,
+      `SELECT c.id, c.book_id, c.series_id, c.name, c.sort_order,
               (SELECT COUNT(*) FROM world_element e WHERE e.category_id = c.id) AS element_count
          FROM world_category c WHERE c.id = ?`
     ).get(row.id)
@@ -238,7 +274,7 @@ function deleteCategory(id) {
 // --- Основы мира: элементы (ТЗ 5.1.3) -----------------------------------------
 
 const ELEMENT_SELECT = `
-  SELECT e.id, e.book_id, e.category_id, c.name AS category_name, e.title, e.body,
+  SELECT e.id, e.book_id, e.series_id, e.category_id, c.name AS category_name, e.title, e.body,
          e.enabled, e.image_asset_id, e.is_draft, e.sort_order, e.created_at, e.updated_at
     FROM world_element e
     LEFT JOIN world_category c ON c.id = e.category_id`;
@@ -267,6 +303,19 @@ function listElements(bookId, categoryId = null) {
   return dbh.prepare(sql).all(...params).map(elementView);
 }
 
+/** '[v9]' Элементы СЕРИИ (опционально — фильтр по серийной категории). */
+function listSeriesElements(seriesId, categoryId = null) {
+  const sid = requireSeries(seriesId);
+  let sql = `${ELEMENT_SELECT} WHERE e.series_id = ?`;
+  const params = [sid];
+  if (categoryId != null) {
+    sql += ' AND e.category_id = ?';
+    params.push(categoryId);
+  }
+  sql += ' ORDER BY e.sort_order ASC, e.id ASC';
+  return dbh.prepare(sql).all(...params).map(elementView);
+}
+
 /** Полный снимок вкладки «Основы мира»: категории + все элементы. */
 function getWorld(bookId) {
   requireReady();
@@ -274,6 +323,16 @@ function getWorld(bookId) {
   return {
     categories: listCategories(id),
     elements: listElements(id)
+  };
+}
+
+/** '[v9]' Снимок «Основы мира» СЕРИИ. */
+function getSeriesWorld(seriesId) {
+  requireReady();
+  const sid = requireSeries(seriesId);
+  return {
+    categories: listSeriesCategories(sid),
+    elements: listSeriesElements(sid)
   };
 }
 
@@ -298,6 +357,26 @@ function createElement(bookId, categoryId = null) {
   return getElement(newId);
 }
 
+/** '[v9]' Новый элемент СЕРИИ. */
+function createSeriesElement(seriesId, categoryId = null) {
+  requireReady();
+  const sid = requireSeries(seriesId);
+  if (categoryId != null) {
+    const cat = dbh
+      .prepare('SELECT id FROM world_category WHERE id = ? AND series_id = ?')
+      .get(Number(categoryId), sid);
+    if (!cat) throw new Error('Выбранная категория не найдена');
+  }
+  const count = dbh.prepare('SELECT COUNT(*) AS n FROM world_element WHERE series_id = ?').get(sid).n;
+  const nextOrder = dbh
+    .prepare('SELECT COALESCE(MAX(sort_order), -1) + 1 AS n FROM world_element WHERE series_id = ?')
+    .get(sid).n;
+  const newId = dbh
+    .prepare('INSERT INTO world_element (series_id, category_id, title, sort_order) VALUES (?, ?, ?, ?)')
+    .run(sid, categoryId ?? null, `Элемент ${count + 1}`, nextOrder).lastInsertRowid;
+  return getElement(newId);
+}
+
 /** Частичное обновление элемента: title/body/category_id/enabled/is_draft. */
 function updateElement(id, data) {
   requireReady();
@@ -309,9 +388,15 @@ function updateElement(id, data) {
   if (data.body !== undefined) updates.body = cleanText(data.body, 'Описание элемента');
   if (data.category_id !== undefined) {
     if (data.category_id != null) {
-      const cat = dbh
-        .prepare('SELECT id FROM world_category WHERE id = ? AND book_id = ?')
-        .get(Number(data.category_id), row.book_id);
+      // '[v9]' Категория проверяется в пределах области элемента (книга или серия).
+      const cat =
+        row.series_id != null
+          ? dbh
+              .prepare('SELECT id FROM world_category WHERE id = ? AND series_id = ?')
+              .get(Number(data.category_id), row.series_id)
+          : dbh
+              .prepare('SELECT id FROM world_category WHERE id = ? AND book_id = ?')
+              .get(Number(data.category_id), row.book_id);
       if (!cat) throw new Error('Выбранная категория не найдена');
     }
     updates.category_id = data.category_id ?? null;
@@ -353,6 +438,29 @@ function reorderElements(bookId, orderedIds) {
   });
   tx();
   touchBook(id);
+}
+
+/** '[v9]' Переупорядочивание элементов СЕРИИ (drag-and-drop). */
+function reorderSeriesElements(seriesId, orderedIds) {
+  requireReady();
+  const sid = requireSeries(seriesId);
+  const ids = orderedIds.map(Number);
+  const existing = new Set(
+    dbh.prepare('SELECT id FROM world_element WHERE series_id = ?').all(sid).map((r) => r.id)
+  );
+  if (ids.length !== existing.size || !ids.every((i) => existing.has(i))) {
+    throw new Error('Список элементов не совпадает с составом серии');
+  }
+  const tx = dbh.transaction(() => {
+    ids.forEach((elemId, index) => {
+      dbh.prepare('UPDATE world_element SET sort_order = ? WHERE id = ? AND series_id = ?').run(
+        index,
+        elemId,
+        sid
+      );
+    });
+  });
+  tx();
 }
 
 function deleteElement(id) {
@@ -454,6 +562,12 @@ function registerIpc(ipcMain) {
   ipcMain.handle('element:delete', (_e, id) => deleteElement(id));
   ipcMain.handle('element:pick-image', (_e, elementId) => pickElementImage(elementId));
   ipcMain.handle('element:remove-image', (_e, elementId) => removeElementImage(elementId));
+
+  // '[v9] Серийная база знаний'
+  ipcMain.handle('world:get-series', (_e, seriesId) => getSeriesWorld(seriesId));
+  ipcMain.handle('category:create-series', (_e, seriesId, name) => createSeriesCategory(seriesId, name));
+  ipcMain.handle('element:create-series', (_e, seriesId, categoryId) => createSeriesElement(seriesId, categoryId));
+  ipcMain.handle('element:reorder-series', (_e, seriesId, orderedIds) => reorderSeriesElements(seriesId, orderedIds));
 }
 
 module.exports = {
@@ -463,15 +577,21 @@ module.exports = {
   getConcept,
   saveConcept,
   getWorld,
+  getSeriesWorld,
   listCategories,
+  listSeriesCategories,
   createCategory,
+  createSeriesCategory,
   renameCategory,
   deleteCategory,
   listElements,
+  listSeriesElements,
   getElement,
   createElement,
+  createSeriesElement,
   updateElement,
   reorderElements,
+  reorderSeriesElements,
   deleteElement,
   pickElementImage,
   removeElementImage

@@ -16,10 +16,12 @@ import {
   renameBook,
   renameSeries,
   resetSeriesCoverAsset,
+  seriesStats,
   type AppInfo,
   type BookView,
   type DbStatus,
   type LibraryData,
+  type SeriesStats,
   type SeriesView
 } from '../api';
 import Dialog from '../components/Dialog';
@@ -266,6 +268,80 @@ function ConfirmDialog({
         </button>
         <button type="button" className="btn btn--danger" disabled={busy} onClick={() => void confirm()}>
           {confirmLabel}
+        </button>
+      </div>
+    </Dialog>
+  );
+}
+
+// '[v9] Серийная база знаний': подтверждение удаления серии со счётчиками
+// серийных сущностей (персонажи, мир, линии, связи), которые будут удалены.
+function DeleteSeriesDialog({
+  series,
+  onClose,
+  onConfirm
+}: {
+  series: SeriesView;
+  onClose: () => void;
+  onConfirm: () => Promise<void>;
+}) {
+  const [stats, setStats] = useState<SeriesStats | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    seriesStats(series.id)
+      .then((s) => {
+        if (alive) setStats(s);
+      })
+      .catch((e) => {
+        if (alive) setErr(errorMessage(e));
+      });
+    return () => {
+      alive = false;
+    };
+  }, [series.id]);
+
+  const confirm = async () => {
+    setBusy(true);
+    setErr(null);
+    try {
+      await onConfirm();
+    } catch (e) {
+      setErr(errorMessage(e));
+      setBusy(false);
+    }
+  };
+
+  const total = stats
+    ? stats.characters + stats.categories + stats.elements + stats.plotlines + stats.relationships
+    : 0;
+
+  return (
+    <Dialog title="Удалить серию?" onClose={onClose}>
+      <p className="confirm-text">
+        Серия «{series.name}» будет удалена. Книги серии сохранятся и станут книгами без серии.
+      </p>
+      {stats && total > 0 && (
+        <p className="confirm-text confirm-text--warn">
+          Вместе с серией будут безвозвратно удалены её серийные сущности:{' '}
+          {stats.characters > 0 && <>персонажей — {stats.characters}; </>}
+          {stats.elements > 0 && <>элементов мира — {stats.elements}; </>}
+          {stats.plotlines > 0 && <>сюжетных линий — {stats.plotlines}; </>}
+          {stats.relationships > 0 && <>связей — {stats.relationships}.</>}
+        </p>
+      )}
+      {stats && total === 0 && (
+        <p className="confirm-text">В серии нет серийных сущностей — удаляется только сама серия.</p>
+      )}
+      {err && <p className="status-err">{err}</p>}
+      <div className="row row--end">
+        <button type="button" className="btn btn--ghost" onClick={onClose}>
+          Отмена
+        </button>
+        <button type="button" className="btn btn--danger" disabled={busy} onClick={() => void confirm()}>
+          Удалить серию
         </button>
       </div>
     </Dialog>
@@ -702,10 +778,8 @@ export default function LibraryScreen({ onOpenBook, onContinueBook, onImportBook
         />
       )}
       {dialog?.kind === 'delete-series' && (
-        <ConfirmDialog
-          title="Удалить серию?"
-          text={`Серия «${dialog.series.name}» будет удалена. Книги серии сохранятся и станут книгами без серии.`}
-          confirmLabel="Удалить серию"
+        <DeleteSeriesDialog
+          series={dialog.series}
           onClose={() => setDialog(null)}
           onConfirm={() => confirmDeleteSeries(dialog.series)}
         />

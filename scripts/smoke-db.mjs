@@ -1,7 +1,7 @@
 // ============================================================================
 // Самопроверка слоя БД (S0.3). Создаёт временную БД, применяет схему и
-// проверяет: user_version (8), состав (31 таблица / 4 триггера), meta,
-// структуру v2/v3/v4/v5/v6/v7/v8 (model_config.local_base_url, провайдер
+// проверяет: user_version (9), состав (31 таблица / 4 триггера), meta,
+// структуру v2/v3/v4/v5/v6/v7/v8/v9 (model_config.local_base_url, провайдер
 // 'openai' в CHECK, подсистемы 'import'/'image_generation'/'tts'/'narration' в
 // CHECK ai_usage, провайдер 'comfyui' в CHECK ai_usage (v8 — локальная
 // генерация изображений), model_config.tts_model/tts_base_url,
@@ -35,7 +35,7 @@ try {
   db.exec(fs.readFileSync(schemaFile, 'utf8'));
 
   const uv = db.pragma('user_version', { simple: true });
-  check('PRAGMA user_version = 8', uv === 8, `получено ${uv}`);
+  check('PRAGMA user_version = 9', uv === 9, `получено ${uv}`);
 
   const count = (type) =>
     db.prepare("SELECT COUNT(*) AS c FROM sqlite_master WHERE type = ? AND name NOT LIKE 'sqlite_%'").get(type).c;
@@ -45,7 +45,7 @@ try {
   check('4 триггера', triggers === 4, `получено ${triggers}`);
 
   const metaVer = db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get();
-  check("meta.schema_version = '8'", metaVer?.value === '8', `получено ${metaVer?.value}`);
+  check("meta.schema_version = '9'", metaVer?.value === '9', `получено ${metaVer?.value}`);
 
   // --- WP9 (schema v2): локальные OpenAI-совместимые серверы ----------------
   const mcCols = db.prepare('PRAGMA table_info(model_config)').all().map((c) => c.name);

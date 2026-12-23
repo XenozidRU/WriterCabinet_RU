@@ -1,14 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  createSeriesWorldCategory,
+  createSeriesWorldElement,
   createWorldCategory,
   createWorldElement,
   deleteWorldCategory,
   deleteWorldElement,
+  getSeriesWorld,
   getWorld,
   pickWorldElementImage,
   readImage,
   removeWorldElementImage,
   renameWorldCategory,
+  reorderSeriesWorldElements,
   reorderWorldElements,
   updateWorldElement,
   type BookView,
@@ -57,10 +61,13 @@ export default function WorldTab({ book }: WorldTabProps) {
   const bodyTimers = useRef<Map<number, number>>(new Map());
 
   const bookId = book.id;
+  // '[v9] Серийная база знаний': область просмотра — книга или серия.
+  const seriesId = book.series_id ?? null;
+  const [scope, setScope] = useState<'book' | 'series'>('book');
 
   const reload = async () => {
     try {
-      const w = await getWorld(bookId);
+      const w = scope === 'series' && seriesId != null ? await getSeriesWorld(seriesId) : await getWorld(bookId);
       setData(w);
       setLoadError(null);
     } catch (e) {
@@ -74,7 +81,7 @@ export default function WorldTab({ book }: WorldTabProps) {
     setExpanded(new Set());
     void reload();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bookId]);
+  }, [bookId, scope]);
 
   // Превью изображений элементов (data URL через asset:image).
   useEffect(() => {
@@ -200,7 +207,12 @@ export default function WorldTab({ book }: WorldTabProps) {
     ids.splice(from, 1);
     const insertAt = hint.position === 'before' ? to : to + 1;
     ids.splice(insertAt, 0, draggedId);
-    await run(() => reorderWorldElements(bookId, ids));
+    // '[v9]' Область сортировки: серия или книга.
+    await run(() =>
+      scope === 'series' && seriesId != null
+        ? reorderSeriesWorldElements(seriesId, ids)
+        : reorderWorldElements(bookId, ids)
+    );
   };
 
   // --- Изображение элемента (фаза 1 — загрузка файла) --------------------------
@@ -218,7 +230,12 @@ export default function WorldTab({ book }: WorldTabProps) {
   const submitCategoryDialog = async (values: Record<string, string>) => {
     if (!categoryDialog) return;
     if (categoryDialog.mode === 'create') {
-      await createWorldCategory(bookId, values.name);
+      // '[v9]' Область категории: серия или книга.
+      if (scope === 'series' && seriesId != null) {
+        await createSeriesWorldCategory(seriesId, values.name);
+      } else {
+        await createWorldCategory(bookId, values.name);
+      }
     } else {
       await renameWorldCategory(categoryDialog.category.id, values.name);
     }
@@ -255,16 +272,45 @@ export default function WorldTab({ book }: WorldTabProps) {
   return (
     <div className="world">
       <div className="world-toolbar">
+        {/* '[v9]' Переключатель области: книга / серия (только если есть серия). */}
+        {seriesId != null && (
+          <div className="relmap-card__modes" role="radiogroup" aria-label="Область мира">
+            {(
+              [
+                { key: 'book', label: 'Книга' },
+                { key: 'series', label: 'Серия' }
+              ] as { key: 'book' | 'series'; label: string }[]
+            ).map((s) => (
+              <button
+                key={s.key}
+                type="button"
+                role="radio"
+                aria-checked={scope === s.key}
+                className={`relmap-mode${scope === s.key ? ' relmap-mode--active' : ''}`}
+                disabled={busy}
+                title={
+                  s.key === 'series'
+                    ? `Мир серии — общий для всех книг цикла «${book.series_name ?? ''}»`
+                    : 'Мир этой книги'
+                }
+                onClick={() => setScope(s.key)}
+              >
+                {s.label}
+              </button>
+            ))}
+          </div>
+        )}
         <button
           type="button"
           className="btn btn--accent"
           disabled={busy}
           onClick={() =>
             void run(async () => {
-              const el = await createWorldElement(
-                bookId,
-                filterId === 'all' ? null : filterId
-              );
+              // '[v9]' Область элемента: серия или книга.
+              const el =
+                scope === 'series' && seriesId != null
+                  ? await createSeriesWorldElement(seriesId, filterId === 'all' ? null : filterId)
+                  : await createWorldElement(bookId, filterId === 'all' ? null : filterId);
               setExpanded((prev) => new Set(prev).add(el.id));
             })
           }
@@ -272,8 +318,9 @@ export default function WorldTab({ book }: WorldTabProps) {
           + Добавить элемент
         </button>
         <span className="world-toolbar__hint">
-          Локации, правила мира, история и другие элементы книги. Включённые элементы попадают в
-          контекст ИИ.
+          {scope === 'series'
+            ? 'Локации, правила мира и история — общие для всех книг цикла. Включённые элементы попадают в контекст ИИ любой книги серии.'
+            : 'Локации, правила мира, история и другие элементы книги. Включённые элементы попадают в контекст ИИ.'}
         </span>
       </div>
 

@@ -133,13 +133,49 @@ function renameSeries(id, name) {
 // Удаление серии: книги сохраняются, их series_id становится NULL (FK SET NULL).
 // WP13: обложка серии удаляется (запись + файл), только если она «сирота» —
 // book_id NULL и на неё больше никто не ссылается (обложки книг не трогаются).
+// '[v9]' Серийные сущности (персонажи/категории/элементы/линии/связи) удаляются
+// каскадом FK; их файлы портретов/изображений (image_asset book_id NULL) чистим
+// явно до удаления серии, иначе файлы остались бы сиротами на диске.
 function deleteSeries(id) {
   requireReady();
   const sid = Number(id);
   const row = dbh.prepare('SELECT cover_image_id FROM series WHERE id = ?').get(sid);
   if (!row) throw new Error('Серия не найдена');
-  dbh.prepare('DELETE FROM series WHERE id = ?').run(sid);
+  // '[v9]' Явная очистка файлов серийных сущностей до каскада.
+  const assetIds = dbh
+    .prepare(
+      `SELECT portrait_image_id AS aid FROM character WHERE series_id = ? AND portrait_image_id IS NOT NULL
+       UNION
+       SELECT image_asset_id FROM world_element WHERE series_id = ? AND image_asset_id IS NOT NULL`
+    )
+    .all(sid, sid)
+    .map((r) => r.aid);
+  const tx = dbh.transaction(() => {
+    for (const aid of assetIds) {
+      const a = dbh.prepare('SELECT path FROM image_asset WHERE id = ?').get(aid);
+      dbh.prepare('DELETE FROM image_asset WHERE id = ?').run(aid);
+      if (a) unlinkAsset(a.path);
+    }
+    dbh.prepare('DELETE FROM series WHERE id = ?').run(sid);
+  });
+  tx();
   if (row.cover_image_id != null) releaseCoverAsset(row.cover_image_id);
+}
+
+// '[v9]' Счётчики серийных сущностей — для диалога подтверждения удаления серии.
+function seriesStats(id) {
+  requireReady();
+  const sid = Number(id);
+  const s = dbh.prepare('SELECT id FROM series WHERE id = ?').get(sid);
+  if (!s) throw new Error('Серия не найдена');
+  const one = (sql) => dbh.prepare(sql).get(sid).c;
+  return {
+    characters: one('SELECT COUNT(*) AS c FROM character WHERE series_id = ?'),
+    categories: one('SELECT COUNT(*) AS c FROM world_category WHERE series_id = ?'),
+    elements: one('SELECT COUNT(*) AS c FROM world_element WHERE series_id = ?'),
+    plotlines: one('SELECT COUNT(*) AS c FROM plotline WHERE series_id = ?'),
+    relationships: one('SELECT COUNT(*) AS c FROM relationship WHERE series_id = ?')
+  };
 }
 
 // WP13: освобождение ассета обложки — удаление записи и файла, если ассет
@@ -385,6 +421,7 @@ function registerIpc(ipcMain) {
   ipcMain.handle('series:create', (_e, name) => createSeries(name));
   ipcMain.handle('series:rename', (_e, id, name) => renameSeries(id, name));
   ipcMain.handle('series:delete', (_e, id) => deleteSeries(id));
+  ipcMain.handle('series:stats', (_e, id) => seriesStats(id));
   // WP13: обложки серий.
   ipcMain.handle('series:pick-cover', (_e, id) => pickSeriesCover(id));
   ipcMain.handle('series:set-cover', (_e, id, assetId) => setSeriesCover(id, assetId));
@@ -404,6 +441,7 @@ module.exports = {
   createSeries,
   renameSeries,
   deleteSeries,
+  seriesStats,
   setSeriesCover,
   resetSeriesCover,
   pickSeriesCover,

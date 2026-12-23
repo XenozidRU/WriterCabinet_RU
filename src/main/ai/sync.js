@@ -142,6 +142,29 @@ function buildSnapshot(bookId) {
     if (lines.length) sections.push({ name: 'Концепция книги', text: lines.join('\n') });
   }
 
+  // '[v9] Серийная база знаний': общие сущности серии — модель должна
+  // дополнять их, а не создавать дубли в книге. Компактно: только названия.
+  const snapSeriesId = dbh.prepare('SELECT series_id FROM book WHERE id = ?').get(bookId)?.series_id ?? null;
+  if (snapSeriesId != null) {
+    const sChars = dbh
+      .prepare('SELECT name, role FROM character WHERE series_id = ? ORDER BY sort_order, id')
+      .all(snapSeriesId);
+    const sEls = dbh
+      .prepare('SELECT title FROM world_element WHERE series_id = ? AND enabled = 1 ORDER BY sort_order, id LIMIT 15')
+      .all(snapSeriesId);
+    const sLines = dbh
+      .prepare('SELECT name FROM plotline WHERE series_id = ? ORDER BY sort_order, id')
+      .all(snapSeriesId);
+    const parts = [];
+    if (sChars.length) parts.push(`Персонажи серии: ${sChars.map((c) => c.name + (c.role ? ` (${c.role})` : '')).join(', ')}`);
+    if (sEls.length) parts.push(`Мир серии: ${sEls.map((e) => e.title || 'Без названия').join(', ')}`);
+    if (sLines.length) parts.push(`Сквозные линии серии: ${sLines.map((p) => p.name || 'Без названия').join(', ')}`);
+    if (parts.length) {
+      parts.push('Эти сущности уже есть в базе серии — не предлагай их повторно; если нужно дополнить — используй точное имя из списка.');
+      sections.push({ name: 'Серийная база знаний (общая для всех книг цикла)', text: parts.join('\n') });
+    }
+  }
+
   const worldEls = dbh
     .prepare(
       `SELECT we.title, we.body, wc.name AS category
@@ -391,11 +414,18 @@ function normTitle(s) {
 
 // --- Валидация предложений -------------------------------------------------------------
 
-/** Справочники текущей базы знаний книги для валидации предложений. */
+/** Справочники текущей базы знаний книги для валидации предложений.
+ * '[v9]' Включает также ПЕРСОНАЖЕЙ СЕРИИ книги: предложения по ним —
+ * дополнение существующих сущностей, а не создание дублей в книге.
+ * При совпадении имён приоритет у книжного персонажа. */
 function buildLookups(bookId) {
-  const chars = dbh
-    .prepare('SELECT id, name, role, bio FROM character WHERE book_id = ? ORDER BY id')
-    .all(bookId);
+  const seriesId = dbh.prepare('SELECT series_id FROM book WHERE id = ?').get(bookId)?.series_id ?? null;
+  const charSql = 'SELECT id, name, role, bio, book_id, series_id FROM character';
+  const chars =
+    seriesId != null
+      ? dbh.prepare(`${charSql} WHERE series_id = ? ORDER BY id`).all(seriesId)
+          .concat(dbh.prepare(`${charSql} WHERE book_id = ? ORDER BY id`).all(bookId))
+      : dbh.prepare(`${charSql} WHERE book_id = ? ORDER BY id`).all(bookId);
   const charByName = new Map();
   for (const c of chars) charByName.set(String(c.name).trim().toLowerCase(), c);
   const attrsByChar = new Map();
@@ -408,9 +438,15 @@ function buildLookups(bookId) {
       );
     }
   }
-  const rels = dbh
-    .prepare('SELECT from_char_id, to_char_id FROM relationship WHERE book_id = ?')
-    .all(bookId);
+  // '[v9]' Дубли связей: рёбра книги + рёбра серии.
+  const rels =
+    seriesId != null
+      ? dbh
+          .prepare('SELECT from_char_id, to_char_id FROM relationship WHERE book_id = ? OR series_id = ?')
+          .all(bookId, seriesId)
+      : dbh
+          .prepare('SELECT from_char_id, to_char_id FROM relationship WHERE book_id = ?')
+          .all(bookId);
   const relPairs = new Set(
     rels.map(
       (r) => `${Math.min(r.from_char_id, r.to_char_id)}:${Math.max(r.from_char_id, r.to_char_id)}`
@@ -434,7 +470,7 @@ function buildLookups(bookId) {
       .all(bookId)
       .map((k) => `${k.chapter_id}:${String(k.title || '').trim().toLowerCase()}`)
   );
-  return { charByName, attrsByChar, relPairs, plotByName, chapByName, kpTitles };
+  return { seriesId, charByName, attrsByChar, relPairs, plotByName, chapByName, kpTitles };
 }
 
 /**
@@ -580,6 +616,16 @@ function normalizeProposals(raw, bookId) {
       );
       continue;
     }
+    // '[v9]' Область связи: оба конца серийные → связь серии; иначе книжная.
+    // Смешанная связь (книга↔серия) вне MVP — пропускаем с предупреждением.
+    const rfSeries = rf.kind === 'existing' && rf.char.series_id != null;
+    const rtSeries = rt.kind === 'existing' && rt.char.series_id != null;
+    if (rfSeries !== rtSeries) {
+      warnings.push(
+        `Связь «${fromName} → ${toName}»: персонажи из разных областей (книга и серия) — пока не поддерживается, пропущена.`
+      );
+      continue;
+    }
     let dup = false;
     if (rf.kind === 'existing' && rt.kind === 'existing') {
       const a = Math.min(rf.char.id, rt.char.id);
@@ -604,6 +650,7 @@ function normalizeProposals(raw, bookId) {
       fromId: rf.kind === 'existing' ? rf.char.id : null,
       toId: rt.kind === 'existing' ? rt.char.id : null,
       characterNew: rf.kind === 'pending' || rt.kind === 'pending',
+      seriesScope: rf.kind === 'existing' && rfSeries && rt.kind === 'existing' && rtSeries,
       color,
       type: normStr(o.type, 100),
       label: normStr(o.label, 100)
@@ -849,6 +896,8 @@ function applyProposals(_event, requestId, ids) {
   if (!chosen.length) throw new Error('Не выбрано ни одного предложения');
 
   const bookId = entry.bookId;
+  // '[v9]' Серия книги — для сопоставления существующих персонажей и связей.
+  const entrySeriesId = dbh.prepare('SELECT series_id FROM book WHERE id = ?').get(bookId)?.series_id ?? null;
   const applied = [];
   const skipped = [];
   /** Созданные в этом применении персонажи: имя(lower) -> id. */
@@ -867,11 +916,14 @@ function applyProposals(_event, requestId, ids) {
       switch (p.group) {
         case 'characters': {
           if (p.op === 'update') {
+            // '[v9]' Персонаж может быть серийным персонажем серии этой книги.
             const cur = dbh
-              .prepare('SELECT role, bio FROM character WHERE id = ? AND book_id = ?')
-              .get(p.targetId, bookId);
+              .prepare(
+                'SELECT role, bio FROM character WHERE id = ? AND (book_id = ? OR (series_id = ? AND series_id IS NOT NULL))'
+              )
+              .get(p.targetId, bookId, entrySeriesId);
             if (!cur) {
-              skipped.push({ id: p.id, reason: 'персонаж не найден' });
+              skipped.push({ id: p.id, reason: 'персонаж не найден в книге или его серии' });
               continue;
             }
             const patch = {};
@@ -932,14 +984,33 @@ function applyProposals(_event, requestId, ids) {
             continue;
           }
           try {
-            charactersRepo.createRelationship({
-              bookId,
-              fromId,
-              toId,
-              color: p.color,
-              type: p.type,
-              label: p.label
-            });
+            // '[v9]' Область связи определяется фактическими областями
+            // персонажей на момент применения: оба серийные → связь серии;
+            // иначе книжная; смешанные — пропуск.
+            const cf = dbh.prepare('SELECT book_id, series_id FROM character WHERE id = ?').get(fromId);
+            const ct = dbh.prepare('SELECT book_id, series_id FROM character WHERE id = ?').get(toId);
+            if (cf && ct && cf.series_id != null && cf.series_id === ct.series_id) {
+              charactersRepo.createRelationship({
+                seriesId: cf.series_id,
+                fromId,
+                toId,
+                color: p.color,
+                type: p.type,
+                label: p.label
+              });
+            } else if (cf && ct && Number(cf.book_id) === Number(bookId) && Number(ct.book_id) === Number(bookId)) {
+              charactersRepo.createRelationship({
+                bookId,
+                fromId,
+                toId,
+                color: p.color,
+                type: p.type,
+                label: p.label
+              });
+            } else {
+              skipped.push({ id: p.id, reason: 'персонажи из разных областей (книга/серия)' });
+              continue;
+            }
             applied.push(p.id);
           } catch (e) {
             skipped.push({ id: p.id, reason: String((e && e.message) || 'связь не создана') });

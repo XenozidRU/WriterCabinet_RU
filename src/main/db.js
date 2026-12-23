@@ -2,7 +2,7 @@
 // ============================================================================
 // Слой БД: SQLite через better-sqlite3 (ТЗ 4.2).
 // Файл: <userData>\library.db, где userData = %APPDATA%\kabir-cabinet (ТЗ 4.4).
-// Схема: schema/library.sql (копия эталона ..\schema_library.sql, user_version=8).
+// Схема: schema/library.sql (копия эталона ..\schema_library.sql, user_version=9).
 // Для существующих БД со старой версией применяются миграции (migrations.js),
 // перед первой миграцией создаётся синхронный бэкап (backups.js).
 // ============================================================================
@@ -11,7 +11,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const Database = require('better-sqlite3');
 
-const SCHEMA_VERSION = 8;
+const SCHEMA_VERSION = 9;
 
 let db = null;
 let dbFile = null;

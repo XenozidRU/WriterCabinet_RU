@@ -1372,6 +1372,16 @@ function applyDraft(bookId, selection = {}) {
 
   if (sel.characters) {
     const chMap = new Map(charactersRepo.listCharacters(bid).map((c) => [normName(c.name), c]));
+    // '[v9] Серийная база знаний': персонаж черновика, совпавший с СЕРИЙНЫМ
+    // персонажем, дополняет его (книжный дубль не создаётся). Книжные
+    // персонажи приоритетнее (загружены первыми).
+    const bookRow = dbh.prepare('SELECT series_id FROM book WHERE id = ?').get(bid);
+    if (bookRow && bookRow.series_id != null) {
+      for (const c of charactersRepo.listSeriesCharacters(bookRow.series_id)) {
+        const k = normName(c.name);
+        if (k && !chMap.has(k)) chMap.set(k, c);
+      }
+    }
     for (const ch of Array.isArray(draft.characters) ? draft.characters : []) {
       const name = String((ch && ch.name) || '').trim();
       if (!name) continue;

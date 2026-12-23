@@ -209,8 +209,8 @@ try {
   log('БД: инициализирована');
 
   check(
-    'Схема: user_version = 8',
-    db.pragma('user_version', { simple: true }) === 8,
+    'Схема: user_version = 9',
+    db.pragma('user_version', { simple: true }) === 9,
     `user_version=${db.pragma('user_version', { simple: true })}`
   );
   const usageSql = db

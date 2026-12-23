@@ -70,7 +70,7 @@ function buildBookContext(bookId, opts = {}) {
   const recentScenes = Number.isFinite(opts.recentScenes) ? opts.recentScenes : 3;
 
   const sections = []; // {name, text}
-  const book = dbh.prepare('SELECT id, title FROM book WHERE id = ?').get(bid);
+  const book = dbh.prepare('SELECT id, title, series_id FROM book WHERE id = ?').get(bid);
   if (!book) throw new Error('Книга не найдена');
 
   // 1. Концепция книги ------------------------------------------------------
@@ -80,6 +80,89 @@ function buildBookContext(bookId, opts = {}) {
       ([f, label]) => `- ${label}: ${clip(concept[f], 400)}`
     );
     if (lines.length) sections.push({ name: 'Концепция книги', text: lines.join('\n') });
+  }
+
+  // 1b. '[v9] Серийная база знаний': другие книги серии + общие сущности серии.
+  if (book.series_id != null) {
+    const series = dbh.prepare('SELECT name FROM series WHERE id = ?').get(book.series_id);
+    if (series) {
+      const otherBooks = dbh
+        .prepare(
+          `SELECT b.title, c.logline
+             FROM book b LEFT JOIN concept c ON c.book_id = b.id
+            WHERE b.series_id = ? AND b.id <> ?
+            ORDER BY b.id`
+        )
+        .all(book.series_id, bid);
+      if (otherBooks.length) {
+        const lines = otherBooks.map(
+          (b) => `- ${b.title}${b.logline ? `: ${clip(b.logline, 300)}` : ''}`
+        );
+        sections.push({ name: `Серия «${series.name}» — другие книги`, text: lines.join('\n') });
+      }
+
+      const sChars = dbh
+        .prepare('SELECT id, name, role, bio FROM character WHERE series_id = ? ORDER BY sort_order, id')
+        .all(book.series_id);
+      const sEls = dbh
+        .prepare(
+          `SELECT we.title, we.body, wc.name AS category
+             FROM world_element we
+             LEFT JOIN world_category wc ON wc.id = we.category_id
+            WHERE we.series_id = ? AND we.enabled = 1
+            ORDER BY we.sort_order, we.id
+            LIMIT 20`
+        )
+        .all(book.series_id);
+      const sLines = dbh
+        .prepare('SELECT name, description FROM plotline WHERE series_id = ? ORDER BY sort_order, id')
+        .all(book.series_id);
+      const sRels = dbh
+        .prepare(
+          `SELECT ca.name AS a, cb.name AS b, r.label, r.type
+             FROM relationship r
+             JOIN character ca ON ca.id = r.from_char_id
+             JOIN character cb ON cb.id = r.to_char_id
+            WHERE r.series_id = ?
+            LIMIT 40`
+        )
+        .all(book.series_id);
+
+      const parts = [];
+      if (sChars.length) {
+        const attrStmt = dbh.prepare(
+          'SELECT title, body FROM attribute WHERE character_id = ? AND enabled = 1 ORDER BY sort_order, id LIMIT 8'
+        );
+        parts.push('Персонажи серии:');
+        for (const c of sChars) {
+          let s = `- ${c.name}${c.role ? ` (${c.role})` : ''}${c.bio ? `: ${clip(c.bio, 500)}` : ''}`;
+          for (const a of attrStmt.all(c.id)) s += `\n  · ${a.title || 'Атрибут'}: ${clip(a.body, 300)}`;
+          parts.push(s);
+        }
+      }
+      if (sEls.length) {
+        parts.push('Мир серии:');
+        for (const e of sEls) {
+          parts.push(`- [${e.category || 'Мир'}] ${e.title || 'Без названия'}: ${clip(e.body, 500)}`);
+        }
+      }
+      if (sLines.length) {
+        parts.push('Сквозные сюжетные линии серии:');
+        for (const l of sLines) {
+          parts.push(`- ${l.name || 'Без названия'}${l.description ? `: ${clip(l.description, 500)}` : ''}`);
+        }
+      }
+      if (sRels.length) {
+        parts.push('Связи серийных персонажей:');
+        for (const r of sRels) parts.push(`- ${r.a} — ${r.label || r.type || 'связан(а)'} — ${r.b}`);
+      }
+      if (parts.length) {
+        sections.push({
+          name: `Серийная база знаний «${series.name}» (общая для всех книг цикла)`,
+          text: parts.join('\n')
+        });
+      }
+    }
   }
 
   // 2. Основы мира (только включённые в контекст элементы) -------------------
@@ -219,7 +302,13 @@ function buildBookContext(bookId, opts = {}) {
   if (mentionedCharIds.size) {
     const lines = [];
     for (const cid of mentionedCharIds) {
-      const c = dbh.prepare('SELECT name, role, bio FROM character WHERE id = ? AND book_id = ?').get(cid, bid);
+      // '[v9]' Упомянутый персонаж может быть серийным (book_id OR series_id).
+      const c = dbh
+        .prepare(
+          `SELECT name, role, bio FROM character
+            WHERE id = ? AND (book_id = ? OR (series_id = ? AND series_id IS NOT NULL))`
+        )
+        .get(cid, bid, book.series_id);
       if (c) lines.push(`- ${c.name}${c.role ? ` (${c.role})` : ''}: ${clip(c.bio, 600) || 'без описания'}`);
     }
     if (lines.length) sections.push({ name: 'Упомянутые персонажи', text: lines.join('\n') });

@@ -3,6 +3,7 @@ import {
   createCharacter,
   createCharacterAttribute,
   createRelationship,
+  createSeriesCharacter,
   deleteCharacter,
   deleteCharacterAttribute,
   deleteRelationship,
@@ -10,6 +11,8 @@ import {
   listCharacterAttributes,
   listCharacterRelationships,
   listCharacters,
+  listSeriesCharacters,
+  listSeriesRelationships,
   listVoices,
   pickCharacterPortrait,
   readImage,
@@ -81,19 +84,32 @@ export default function CharactersTab({ book }: CharactersTabProps) {
   const attrTimers = useRef<Map<number, number>>(new Map());
 
   const bookId = book.id;
+  // '[v9] Серийная база знаний': область просмотра — книга или серия.
+  // Переключатель показывается только если у книги есть серия.
+  const seriesId = book.series_id ?? null;
+  const [scope, setScope] = useState<'book' | 'series'>('book');
   const selected = useMemo(
     () => characters.find((c) => c.id === selectedId) ?? null,
     [characters, selectedId]
   );
 
-  // --- Загрузка данных книги ---------------------------------------------------
+  // --- Загрузка данных (книга или серия) -----------------------------------------
   const reloadBook = async () => {
     try {
-      const [chars, rels, voiceList] = await Promise.all([
-        listCharacters(bookId),
-        listBookRelationships(bookId),
-        listVoices(bookId)
-      ]);
+      let chars: CharacterView[];
+      let rels: RelationshipView[];
+      if (scope === 'series' && seriesId != null) {
+        [chars, rels] = await Promise.all([
+          listSeriesCharacters(seriesId),
+          listSeriesRelationships(seriesId)
+        ]);
+      } else {
+        [chars, rels] = await Promise.all([
+          listCharacters(bookId),
+          listBookRelationships(bookId)
+        ]);
+      }
+      const voiceList = await listVoices(bookId);
       setCharacters(chars);
       setRelationships(rels);
       setVoices(voiceList);
@@ -131,7 +147,7 @@ export default function CharactersTab({ book }: CharactersTabProps) {
       alive = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bookId]);
+  }, [bookId, scope]);
 
   // Данные выбранного персонажа.
   useEffect(() => {
@@ -183,7 +199,11 @@ export default function CharactersTab({ book }: CharactersTabProps) {
   // --- Персонажи -----------------------------------------------------------------
   const addCharacter = () => {
     void run(async () => {
-      const c = await createCharacter(bookId);
+      // '[v9]' В области серии создаём серийного персонажа (виден всем книгам цикла).
+      const c =
+        scope === 'series' && seriesId != null
+          ? await createSeriesCharacter(seriesId)
+          : await createCharacter(bookId);
       const chars = await reloadBook();
       if (chars) setSelectedId(c.id);
       setSubtab('attributes');
@@ -342,6 +362,34 @@ export default function CharactersTab({ book }: CharactersTabProps) {
         <h2 className="characters-toolbar__title">
           Персонажи <span className="characters-toolbar__count">{characters.length}</span>
         </h2>
+        {/* '[v9]' Переключатель области: книга / серия (только если есть серия). */}
+        {seriesId != null && (
+          <div className="relmap-card__modes" role="radiogroup" aria-label="Область персонажей">
+            {(
+              [
+                { key: 'book', label: 'Книга' },
+                { key: 'series', label: 'Серия' }
+              ] as { key: 'book' | 'series'; label: string }[]
+            ).map((s) => (
+              <button
+                key={s.key}
+                type="button"
+                role="radio"
+                aria-checked={scope === s.key}
+                className={`relmap-mode${scope === s.key ? ' relmap-mode--active' : ''}`}
+                disabled={busy}
+                title={
+                  s.key === 'series'
+                    ? `Серийные персонажи — общие для всех книг цикла «${book.series_name ?? ''}»`
+                    : 'Персонажи этой книги'
+                }
+                onClick={() => setScope(s.key)}
+              >
+                {s.label}
+              </button>
+            ))}
+          </div>
+        )}
         <span className="characters-toolbar__spacer" />
         <button
           type="button"
@@ -550,12 +598,15 @@ export default function CharactersTab({ book }: CharactersTabProps) {
                       }}
                     >
                       <option value="">— не выбран —</option>
-                      {voices.map((v) => (
-                        <option key={v.id} value={v.id}>
-                          {v.name}
-                          {v.book_id === null ? ' (общий)' : ''}
-                        </option>
-                      ))}
+                      {voices
+                        // '[v9]' Серийному персонажу доступен только глобальный голос.
+                        .filter((v) => scope === 'series' ? v.book_id === null : true)
+                        .map((v) => (
+                          <option key={v.id} value={v.id}>
+                            {v.name}
+                            {v.book_id === null ? ' (общий)' : ''}
+                          </option>
+                        ))}
                     </select>
                     <span className="field__hint">
                       Голос для озвучки реплик персонажа; его описание уходит в TTS-модель.
@@ -841,8 +892,14 @@ function NewRelationDialog({ characters, initialFromId, onClose, onCreated }: Ne
     setBusy(true);
     setError(null);
     try {
+      // '[v9]' Область связи определяется персонажем: серийный персонаж → связь
+      // серии, книжный → связь книги (оба конца связи всегда в одной области).
+      const scopeArg =
+        from.series_id != null
+          ? { seriesId: from.series_id }
+          : { bookId: from.book_id ?? undefined };
       await createRelationship({
-        bookId: from.book_id,
+        ...scopeArg,
         fromId: from.id,
         toId: to.id,
         color

@@ -151,10 +151,16 @@ function setSceneCharacters(sceneId, ids) {
   requireReady();
   const target = structure.getScene(sceneId);
   const bookId = bookIdOfScene(target.id);
+  // '[v9]' Участники сцены: персонажи книги ИЛИ персонажи серии книги.
+  const seriesId = dbh.prepare('SELECT series_id FROM book WHERE id = ?').get(bookId)?.series_id ?? null;
   const list = Array.isArray(ids) ? [...new Set(ids.map(Number))] : [];
   for (const cid of list) {
-    const row = dbh.prepare('SELECT id FROM character WHERE id = ? AND book_id = ?').get(cid, bookId);
-    if (!row) throw new Error('Персонаж не найден в этой книге');
+    const row = dbh
+      .prepare(
+        'SELECT id FROM character WHERE id = ? AND (book_id = ? OR (series_id = ? AND series_id IS NOT NULL))'
+      )
+      .get(cid, bookId, seriesId);
+    if (!row) throw new Error('Персонаж не найден в этой книге или её серии');
   }
   dbh.transaction(() => {
     dbh.prepare('DELETE FROM scene_character WHERE scene_id = ?').run(target.id);

@@ -22,6 +22,15 @@
 // Схема v8 (22.12.2026, бэклог §11 п.3 — локальная генерация изображений):
 // CHECK в ai_usage.provider расширяется значением 'comfyui' (запросы к
 // локальному серверу ComfyUI) — та же пересборка ai_usage.
+// Схема v9 (24.12.2026 — «серийная база знаний», ПЛАН_разработки_серийная_
+// база_знаний.md): у character/world_category/world_element/plotline/
+// relationship book_id допускает NULL и добавляется series_id (CHECK: ровно
+// одна область — книга или серия). Пересборка пяти таблиц по стандартной
+// процедуре, НО с временным PRAGMA foreign_keys=OFF: у пересобираемых таблиц
+// есть FK-дочерние (attribute/relationship/scene_character → character;
+// world_element → world_category; act/key_point → plotline), и DROP TABLE
+// при включённых FK каскадно уничтожил бы их строки. Заодно пересоздаются
+// частичные уникальные индексы ребёр и триггеры обратной связи (обе области).
 //
 // Вызывается из db.init() для существующих БД, где user_version < SCHEMA_VERSION.
 // Перед первой миграцией db.init делает синхронный бэкап (backups.
@@ -562,6 +571,205 @@ function migrateV7toV8(db) {
   }
 }
 
+/**
+ * v8 → v9 (24.12.2026 — «серийная база знаний», ПЛАН_разработки_серийная_
+ * база_знаний.md). Персонажи, категории и элементы мира, сюжетные линии и
+ * связи могут принадлежать СЕРИИ (series_id), а не книге: book_id становится
+ * допускающим NULL, добавляется CHECK «ровно одна область» (book_id XOR
+ * series_id). Серийные сущности попадают в контекст ИИ всех книг серии.
+ *
+ * Пересборка character/world_category/world_element/plotline/relationship по
+ * стандартной процедуре (новая таблица → копирование → DROP → RENAME).
+ * ВАЖНО: на время пересборки выключается PRAGMA foreign_keys (и включается
+ * обратно в finally) — у пересобираемых таблиц есть FK-дочерние (attribute,
+ * relationship, scene_character → character; world_element → world_category;
+ * act, key_point → plotline), и DROP TABLE при включённых FK каскадно
+ * уничтожил бы их строки. Все пять пересборок — в одной транзакции.
+ *
+ * Уникальность ребра relationship: прежний индекс ux_relationship_dir
+ * (book_id, from, to) не годится для серийных рёбер (в SQLite NULL в
+ * уникальном индексе считается различным) — заменяется двумя частичными
+ * индексами (по книге и по серии). Триггеры trg_relationship_no_reverse_*
+ * пересоздаются с проверкой в пределах общей области.
+ *
+ * Данные строк полностью сохраняются (book_id прежний, series_id NULL —
+ * существующие сущности остаются книжными).
+ */
+function migrateV8toV9(db) {
+  // Идемпотентность: смотрим на фактическую структуру character, а не только
+  // на user_version — возможно, предыдущая попытка прервалась.
+  const chrSql = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'character'")
+    .get()?.sql ?? '';
+  if (/series_id/.test(chrSql)) {
+    // Серийная колонка уже на месте (прерванная попытка) — просто версии.
+    db.exec("UPDATE meta SET value = '9' WHERE key = 'schema_version'");
+    db.pragma('user_version = 9');
+    return;
+  }
+
+  // FK-дочерние таблицы пересобираемых сущностей: DROP без каскада.
+  db.pragma('foreign_keys = OFF');
+  try {
+    db.exec('BEGIN');
+    try {
+      db.exec(`
+        -- 1. character ------------------------------------------------------
+        CREATE TABLE character_new (
+          id                INTEGER PRIMARY KEY AUTOINCREMENT,
+          book_id           INTEGER REFERENCES book(id) ON DELETE CASCADE,
+          series_id         INTEGER REFERENCES series(id) ON DELETE CASCADE,
+          name              TEXT NOT NULL,
+          role              TEXT NOT NULL DEFAULT '',
+          bio               TEXT NOT NULL DEFAULT '',
+          portrait_image_id INTEGER REFERENCES image_asset(id) ON DELETE SET NULL,
+          voice_id          INTEGER REFERENCES voice(id) ON DELETE SET NULL,
+          sort_order        INTEGER NOT NULL DEFAULT 0,
+          created_at        TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at        TEXT NOT NULL DEFAULT (datetime('now')),
+          CHECK ((book_id IS NOT NULL) != (series_id IS NOT NULL))
+        );
+        INSERT INTO character_new
+          (id, book_id, name, role, bio, portrait_image_id, voice_id,
+           sort_order, created_at, updated_at)
+        SELECT id, book_id, name, role, bio, portrait_image_id, voice_id,
+               sort_order, created_at, updated_at
+          FROM character;
+        DROP TABLE character;
+        ALTER TABLE character_new RENAME TO character;
+        CREATE INDEX ix_character_book ON character(book_id);
+        CREATE INDEX ix_character_series ON character(series_id);
+
+        -- 2. world_category -------------------------------------------------
+        CREATE TABLE world_category_new (
+          id         INTEGER PRIMARY KEY AUTOINCREMENT,
+          book_id    INTEGER REFERENCES book(id) ON DELETE CASCADE,
+          series_id  INTEGER REFERENCES series(id) ON DELETE CASCADE,
+          name       TEXT NOT NULL,
+          sort_order INTEGER NOT NULL DEFAULT 0,
+          CHECK ((book_id IS NOT NULL) != (series_id IS NOT NULL))
+        );
+        INSERT INTO world_category_new (id, book_id, name, sort_order)
+          SELECT id, book_id, name, sort_order FROM world_category;
+        DROP TABLE world_category;
+        ALTER TABLE world_category_new RENAME TO world_category;
+        CREATE INDEX ix_world_category_book ON world_category(book_id);
+        CREATE INDEX ix_world_category_series ON world_category(series_id);
+
+        -- 3. world_element --------------------------------------------------
+        CREATE TABLE world_element_new (
+          id              INTEGER PRIMARY KEY AUTOINCREMENT,
+          book_id         INTEGER REFERENCES book(id) ON DELETE CASCADE,
+          series_id       INTEGER REFERENCES series(id) ON DELETE CASCADE,
+          category_id     INTEGER REFERENCES world_category(id) ON DELETE SET NULL,
+          title           TEXT NOT NULL DEFAULT '',
+          body            TEXT NOT NULL DEFAULT '',
+          enabled         INTEGER NOT NULL DEFAULT 1,
+          image_asset_id  INTEGER REFERENCES image_asset(id) ON DELETE SET NULL,
+          is_draft        INTEGER NOT NULL DEFAULT 1,
+          sort_order      INTEGER NOT NULL DEFAULT 0,
+          created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at      TEXT NOT NULL DEFAULT (datetime('now')),
+          CHECK ((book_id IS NOT NULL) != (series_id IS NOT NULL))
+        );
+        INSERT INTO world_element_new
+          (id, book_id, category_id, title, body, enabled, image_asset_id,
+           is_draft, sort_order, created_at, updated_at)
+        SELECT id, book_id, category_id, title, body, enabled, image_asset_id,
+               is_draft, sort_order, created_at, updated_at
+          FROM world_element;
+        DROP TABLE world_element;
+        ALTER TABLE world_element_new RENAME TO world_element;
+        CREATE INDEX ix_world_element_book ON world_element(book_id, sort_order);
+        CREATE INDEX ix_world_element_series ON world_element(series_id, sort_order);
+        CREATE INDEX ix_world_element_category ON world_element(category_id);
+
+        -- 4. plotline ---------------------------------------------------------
+        CREATE TABLE plotline_new (
+          id          INTEGER PRIMARY KEY AUTOINCREMENT,
+          book_id     INTEGER REFERENCES book(id) ON DELETE CASCADE,
+          series_id   INTEGER REFERENCES series(id) ON DELETE CASCADE,
+          name        TEXT NOT NULL DEFAULT '',
+          description TEXT NOT NULL DEFAULT '',
+          sort_order  INTEGER NOT NULL DEFAULT 0,
+          CHECK ((book_id IS NOT NULL) != (series_id IS NOT NULL))
+        );
+        INSERT INTO plotline_new (id, book_id, name, description, sort_order)
+          SELECT id, book_id, name, description, sort_order FROM plotline;
+        DROP TABLE plotline;
+        ALTER TABLE plotline_new RENAME TO plotline;
+        CREATE INDEX ix_plotline_book ON plotline(book_id);
+        CREATE INDEX ix_plotline_series ON plotline(series_id);
+
+        -- 5. relationship -----------------------------------------------------
+        CREATE TABLE relationship_new (
+          id           INTEGER PRIMARY KEY AUTOINCREMENT,
+          book_id      INTEGER REFERENCES book(id) ON DELETE CASCADE,
+          series_id    INTEGER REFERENCES series(id) ON DELETE CASCADE,
+          from_char_id INTEGER NOT NULL REFERENCES character(id) ON DELETE CASCADE,
+          to_char_id   INTEGER NOT NULL REFERENCES character(id) ON DELETE CASCADE,
+          type         TEXT NOT NULL DEFAULT '',
+          label        TEXT NOT NULL DEFAULT '',
+          color        TEXT NOT NULL DEFAULT 'neutral',
+          created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+          CHECK (from_char_id <> to_char_id),
+          CHECK ((book_id IS NOT NULL) != (series_id IS NOT NULL))
+        );
+        INSERT INTO relationship_new
+          (id, book_id, from_char_id, to_char_id, type, label, color, created_at)
+        SELECT id, book_id, from_char_id, to_char_id, type, label, color, created_at
+          FROM relationship;
+        DROP TABLE relationship;
+        ALTER TABLE relationship_new RENAME TO relationship;
+        CREATE INDEX ix_relationship_book ON relationship(book_id);
+        CREATE INDEX ix_relationship_series ON relationship(series_id);
+        CREATE UNIQUE INDEX ux_relationship_dir_book
+          ON relationship(book_id, from_char_id, to_char_id) WHERE book_id IS NOT NULL;
+        CREATE UNIQUE INDEX ux_relationship_dir_series
+          ON relationship(series_id, from_char_id, to_char_id) WHERE series_id IS NOT NULL;
+
+        -- Триггеры обратной связи: проверка в пределах общей области.
+        CREATE TRIGGER trg_relationship_no_reverse_ins BEFORE INSERT ON relationship
+        FOR EACH ROW
+        BEGIN
+            SELECT RAISE(ABORT, 'Связь в обратную сторону уже существует')
+            WHERE EXISTS (
+                SELECT 1 FROM relationship
+                WHERE ((NEW.book_id IS NOT NULL AND book_id = NEW.book_id)
+                    OR (NEW.series_id IS NOT NULL AND series_id = NEW.series_id))
+                  AND from_char_id = NEW.to_char_id
+                  AND to_char_id = NEW.from_char_id
+            );
+        END;
+
+        CREATE TRIGGER trg_relationship_no_reverse_upd BEFORE UPDATE OF from_char_id, to_char_id ON relationship
+        FOR EACH ROW
+        BEGIN
+            SELECT RAISE(ABORT, 'Связь в обратную сторону уже существует')
+            WHERE EXISTS (
+                SELECT 1 FROM relationship
+                WHERE ((NEW.book_id IS NOT NULL AND book_id = NEW.book_id)
+                    OR (NEW.series_id IS NOT NULL AND series_id = NEW.series_id))
+                  AND id <> NEW.id
+                  AND from_char_id = NEW.to_char_id
+                  AND to_char_id = NEW.from_char_id
+            );
+        END;
+      `);
+
+      // Служебные версии.
+      db.exec("UPDATE meta SET value = '9' WHERE key = 'schema_version'");
+      db.pragma('user_version = 9');
+      db.exec('COMMIT');
+    } catch (e) {
+      try { db.exec('ROLLBACK'); } catch { /* транзакция могла уже откатиться */ }
+      throw new Error(`Миграция схемы v8→v9 не удалась: ${e.message}`);
+    }
+  } finally {
+    db.pragma('foreign_keys = ON');
+  }
+}
+
 const MIGRATIONS = {
   1: migrateV1toV2,
   2: migrateV2toV3,
@@ -569,7 +777,8 @@ const MIGRATIONS = {
   4: migrateV4toV5,
   5: migrateV5toV6,
   6: migrateV6toV7,
-  7: migrateV7toV8
+  7: migrateV7toV8,
+  8: migrateV8toV9
 };
 
 /**
@@ -613,5 +822,6 @@ module.exports = {
   migrateV4toV5,
   migrateV5toV6,
   migrateV6toV7,
-  migrateV7toV8
+  migrateV7toV8,
+  migrateV8toV9
 };

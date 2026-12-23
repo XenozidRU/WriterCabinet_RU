@@ -4,7 +4,7 @@
 -- Файл БД:      %APPDATA%\kabir-cabinet\library.db (+ папка ассетов рядом)
 -- СУБД:         SQLite, доступ через better-sqlite3.
 --                При каждом подключении обязательно: PRAGMA foreign_keys = ON;
--- Версия схемы: PRAGMA user_version = 8  (и дублируется в таблице meta)
+-- Версия схемы: PRAGMA user_version = 9  (и дублируется в таблице meta)
 -- Основание:    ТЗ «Кабинет Кабира» v1.2 от 12.12.2026, раздел 6 «Модель
 --               данных»; функциональные требования — разделы 5.1–5.3.
 -- История версий:
@@ -40,6 +40,15 @@
 --        изображений. В ai_usage разрешён провайдер 'comfyui' (запросы к
 --        локальному серверу ComfyUI). Миграция v7→v8: src/main/migrations.js
 --        (пересборка ai_usage, перед миграцией — синхронный бэкап VACUUM INTO).
+--   v9 — 24.12.2026 («серийная база знаний», ПЛАН_разработки_серийная_база_
+--        знаний.md): у character/world_category/world_element/plotline/
+--        relationship book_id стал допускать NULL и добавлен series_id
+--        (CHECK: сущность принадлежит ровно одной области — книге или серии);
+--        серийные сущности попадают в контекст ИИ всех книг серии.
+--        Миграция v8→v9: src/main/migrations.js (пересборка пяти таблиц с
+--        временным PRAGMA foreign_keys=OFF; пересоздание частичных
+--        уникальных индексов и триггеров связей; перед миграцией —
+--        синхронный бэкап VACUUM INTO).
 --
 -- Соглашения:
 --   * id              — INTEGER PRIMARY KEY AUTOINCREMENT;
@@ -109,13 +118,14 @@
 --      текста); триггеры его не пересчитывают.
 --   4. Удаление книги удаляет ВСЕ её данные (ON DELETE CASCADE) — включая
 --      структуру, базу знаний, чаты, ассеты книги. Удаление серии обнуляет
---      book.series_id (книги сохраняются).
+--      book.series_id (книги сохраняются) и каскадно удаляет СЕРИЙНЫЕ сущности
+--      (персонажи/категории/элементы/линии/связи с series_id, v9).
 --   5. Векторный индекс RAG (sqlite-vec) добавляется отдельным скриптом
 --      после подключения расширения sqlite-vec — см. блок в конце файла.
 -- ============================================================================
 
 PRAGMA foreign_keys = ON;
-PRAGMA user_version = 8;
+PRAGMA user_version = 9;
 
 BEGIN;
 
@@ -194,18 +204,26 @@ CREATE TABLE concept (
 -- 4. Основы мира: категории и элементы (ТЗ 5.1.3)
 -- ============================================================================
 
+-- '[v9] Серийная база знаний': сущность принадлежит РОВНО одной области —
+-- книге ИЛИ серии (book_id XOR series_id). Серийные сущности видны во всех
+-- книгах серии (контекст ИИ). Удаление серии каскадно удаляет её серийные
+-- сущности; удаление книги — только её книжные.
 CREATE TABLE world_category (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    book_id    INTEGER NOT NULL REFERENCES book(id) ON DELETE CASCADE,
+    book_id    INTEGER REFERENCES book(id) ON DELETE CASCADE,
+    series_id  INTEGER REFERENCES series(id) ON DELETE CASCADE,
     name       TEXT NOT NULL,
-    sort_order INTEGER NOT NULL DEFAULT 0
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    CHECK ((book_id IS NOT NULL) != (series_id IS NOT NULL))
 );
 
 CREATE INDEX ix_world_category_book ON world_category(book_id);
+CREATE INDEX ix_world_category_series ON world_category(series_id);
 
 CREATE TABLE world_element (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
-    book_id         INTEGER NOT NULL REFERENCES book(id) ON DELETE CASCADE,
+    book_id         INTEGER REFERENCES book(id) ON DELETE CASCADE,
+    series_id       INTEGER REFERENCES series(id) ON DELETE CASCADE,
     category_id     INTEGER REFERENCES world_category(id) ON DELETE SET NULL, -- 'Нет' = NULL
     title           TEXT NOT NULL DEFAULT '',  -- заголовок с инлайн-переименованием
     body            TEXT NOT NULL DEFAULT '',  -- описание (свободный текст / Markdown)
@@ -214,19 +232,24 @@ CREATE TABLE world_element (
     is_draft        INTEGER NOT NULL DEFAULT 1, -- 1 = «Черновик», 0 = «Готово»
     sort_order      INTEGER NOT NULL DEFAULT 0, -- drag-сортировка
     created_at      TEXT NOT NULL DEFAULT (datetime('now')),
-    updated_at      TEXT NOT NULL DEFAULT (datetime('now'))
+    updated_at      TEXT NOT NULL DEFAULT (datetime('now')),
+    CHECK ((book_id IS NOT NULL) != (series_id IS NOT NULL))
 );
 
 CREATE INDEX ix_world_element_book ON world_element(book_id, sort_order);
+CREATE INDEX ix_world_element_series ON world_element(series_id, sort_order);
 CREATE INDEX ix_world_element_category ON world_element(category_id);
 
 -- ============================================================================
 -- 5. Персонажи, атрибуты, связи (ТЗ 5.1.4)
 -- ============================================================================
 
+-- '[v9]' book_id XOR series_id — персонаж книги или персонаж серии
+-- (серийные персонажи видны во всех книгах серии и попадают в их контекст ИИ).
 CREATE TABLE character (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
-    book_id           INTEGER NOT NULL REFERENCES book(id) ON DELETE CASCADE,
+    book_id           INTEGER REFERENCES book(id) ON DELETE CASCADE,
+    series_id         INTEGER REFERENCES series(id) ON DELETE CASCADE,
     name              TEXT NOT NULL,
     role              TEXT NOT NULL DEFAULT '',  -- роль в истории
     bio               TEXT NOT NULL DEFAULT '',  -- свободное описание
@@ -236,10 +259,12 @@ CREATE TABLE character (
                     -- NULL — голос не назначен; при удалении голоса — SET NULL.
     sort_order        INTEGER NOT NULL DEFAULT 0,
     created_at        TEXT NOT NULL DEFAULT (datetime('now')),
-    updated_at        TEXT NOT NULL DEFAULT (datetime('now'))
+    updated_at        TEXT NOT NULL DEFAULT (datetime('now')),
+    CHECK ((book_id IS NOT NULL) != (series_id IS NOT NULL))
 );
 
 CREATE INDEX ix_character_book ON character(book_id);
+CREATE INDEX ix_character_series ON character(series_id);
 
 -- '[расширение]' Атрибут персонажа (ТЗ: сущность Attribute).
 CREATE TABLE attribute (
@@ -258,30 +283,40 @@ CREATE INDEX ix_attribute_character ON attribute(character_id);
 -- отображения (см. решение 1 в шапке). color — ключ палитры:
 -- neutral | blue | indigo | violet | rose | scarlet | orange | amber
 -- (и др. — произвольные значения допустимы).
+-- '[v9]' book_id XOR series_id: связь книги связывает персонажей книги,
+-- связь серии — серийных персонажей. Уникальность ребра — два частичных
+-- индекса (в SQLite NULL в уникальном индексе считается различным).
 CREATE TABLE relationship (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    book_id      INTEGER NOT NULL REFERENCES book(id) ON DELETE CASCADE,
+    book_id      INTEGER REFERENCES book(id) ON DELETE CASCADE,
+    series_id    INTEGER REFERENCES series(id) ON DELETE CASCADE,
     from_char_id INTEGER NOT NULL REFERENCES character(id) ON DELETE CASCADE,
     to_char_id   INTEGER NOT NULL REFERENCES character(id) ON DELETE CASCADE,
     type         TEXT NOT NULL DEFAULT '',  -- тип отношений (напр. 'семья', 'работа')
     label        TEXT NOT NULL DEFAULT '',  -- короткая подпись на ребре графа
     color        TEXT NOT NULL DEFAULT 'neutral',
     created_at   TEXT NOT NULL DEFAULT (datetime('now')),
-    CHECK (from_char_id <> to_char_id)
+    CHECK (from_char_id <> to_char_id),
+    CHECK ((book_id IS NOT NULL) != (series_id IS NOT NULL))
 );
 
 CREATE INDEX ix_relationship_book ON relationship(book_id);
-CREATE UNIQUE INDEX ux_relationship_dir ON relationship(book_id, from_char_id, to_char_id);
+CREATE INDEX ix_relationship_series ON relationship(series_id);
+CREATE UNIQUE INDEX ux_relationship_dir_book ON relationship(book_id, from_char_id, to_char_id)
+    WHERE book_id IS NOT NULL;
+CREATE UNIQUE INDEX ux_relationship_dir_series ON relationship(series_id, from_char_id, to_char_id)
+    WHERE series_id IS NOT NULL;
 
--- Одно ребро на пару персонажей в пределах книги: дубль в обратную сторону
--- (B->A при существующем A->B) запрещается на уровне БД.
+-- Одно ребро на пару персонажей в пределах ОБЛАСТИ (книга или серия): дубль
+-- в обратную сторону (B->A при существующем A->B) запрещается на уровне БД.
 CREATE TRIGGER trg_relationship_no_reverse_ins BEFORE INSERT ON relationship
 FOR EACH ROW
 BEGIN
     SELECT RAISE(ABORT, 'Связь в обратную сторону уже существует')
     WHERE EXISTS (
         SELECT 1 FROM relationship
-        WHERE book_id = NEW.book_id
+        WHERE ((NEW.book_id IS NOT NULL AND book_id = NEW.book_id)
+            OR (NEW.series_id IS NOT NULL AND series_id = NEW.series_id))
           AND from_char_id = NEW.to_char_id
           AND to_char_id = NEW.from_char_id
     );
@@ -293,7 +328,8 @@ BEGIN
     SELECT RAISE(ABORT, 'Связь в обратную сторону уже существует')
     WHERE EXISTS (
         SELECT 1 FROM relationship
-        WHERE book_id = NEW.book_id
+        WHERE ((NEW.book_id IS NOT NULL AND book_id = NEW.book_id)
+            OR (NEW.series_id IS NOT NULL AND series_id = NEW.series_id))
           AND id <> NEW.id
           AND from_char_id = NEW.to_char_id
           AND to_char_id = NEW.from_char_id
@@ -314,15 +350,20 @@ CREATE TABLE scene_character (
 --    (ТЗ 5.1.5)
 -- ============================================================================
 
+-- '[v9]' book_id XOR series_id: серийная сюжетная линия не имеет актов
+-- (только название+описание) и попадает в контекст всех книг серии.
 CREATE TABLE plotline (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    book_id     INTEGER NOT NULL REFERENCES book(id) ON DELETE CASCADE,
+    book_id     INTEGER REFERENCES book(id) ON DELETE CASCADE,
+    series_id   INTEGER REFERENCES series(id) ON DELETE CASCADE,
     name        TEXT NOT NULL DEFAULT '',
     description TEXT NOT NULL DEFAULT '',
-    sort_order  INTEGER NOT NULL DEFAULT 0
+    sort_order  INTEGER NOT NULL DEFAULT 0,
+    CHECK ((book_id IS NOT NULL) != (series_id IS NOT NULL))
 );
 
 CREATE INDEX ix_plotline_book ON plotline(book_id);
+CREATE INDEX ix_plotline_series ON plotline(series_id);
 
 CREATE TABLE act (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -684,7 +725,7 @@ END;
 -- 12. Служебные записи
 -- ============================================================================
 
-INSERT INTO meta(key, value) VALUES ('schema_version', '8');
+INSERT INTO meta(key, value) VALUES ('schema_version', '9');
 
 COMMIT;
 
@@ -709,6 +750,10 @@ COMMIT;
 -- audio_asset/audio_segment, model_config.tts_model/tts_base_url,
 -- character.voice_id, пересборка ai_usage с 'tts'; v5→v6 — пересборка
 -- ai_usage с 'narration'; v6→v7 — таблица music_track (CREATE TABLE IF NOT
--- EXISTS, идемпотентна); v7→v8 — пересборка ai_usage с провайдером 'comfyui'));
+-- EXISTS, идемпотентна); v7→v8 — пересборка ai_usage с провайдером 'comfyui';
+-- v8→v9 — «серийная база знаний»: book_id допускает NULL и добавлен series_id
+-- у character/world_category/world_element/plotline/relationship (CHECK ровно
+-- одна область — книга или серия), пересобраны уникальные индексы и триггеры
+-- связей);
 -- db.init применяет миграции автоматически, перед первой миграцией делается
 -- синхронный бэкап (VACUUM INTO + копия ассетов, запись в таблицу backup).

@@ -6,7 +6,7 @@ import {
   getRagStatus,
   getTree,
   insertTextIntoScene,
-  listCharacters,
+  listCharactersForBook,
   listChats,
   listChatMessages,
   onAiChunk,
@@ -48,6 +48,8 @@ interface SceneOption {
 interface CharacterOption {
   id: number;
   name: string;
+  /** '[v9]' Персонаж серии (виден во всех книгах цикла) — помечается в автодополнении. */
+  series?: boolean;
 }
 
 interface AutocompleteState {
@@ -140,8 +142,12 @@ export default function ChatPanel({ book, onOpenScene }: ChatPanelProps) {
           }
         }
         setScenes(opts);
-        const chars = await listCharacters(book.id);
-        if (!cancelled) setCharacters(chars.map((c) => ({ id: c.id, name: c.name })));
+        // '[v9]' Персонажи книги + её серии (серийные помечаются в автодополнении).
+        const chars = await listCharactersForBook(book.id);
+        if (!cancelled)
+          setCharacters(
+            chars.map((c) => ({ id: c.id, name: c.name, series: c.series_id != null }))
+          );
         const rs = await getRagStatus();
         if (!cancelled) setRagStatus(rs);
       } catch (e) {
@@ -617,7 +623,11 @@ export default function ChatPanel({ book, onOpenScene }: ChatPanelProps) {
             {autocomplete.items.map((it, idx) => {
               const isScene = 'path' in it;
               const label = isScene ? (it as SceneOption).title : (it as CharacterOption).name;
-              const sub = isScene ? (it as SceneOption).path : 'персонаж';
+              const sub = isScene
+                ? (it as SceneOption).path
+                : (it as CharacterOption).series
+                  ? 'персонаж серии'
+                  : 'персонаж';
               return (
                 <button
                   key={`${it.id}`}

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { BookView, StructureTree, PlotlineLeaf, ActLeaf, ChapterLeaf, SceneLeaf, KeyPointView } from '../../api';
+import type { BookView, StructureTree, PlotlineLeaf, ActLeaf, ChapterLeaf, SceneLeaf, KeyPointView, SeriesPlotlineView } from '../../api';
 import * as api from '../../api';
 import { FormDialog, ConfirmDialog } from './StructureDialogs';
 import VersionsDialog from '../VersionsDialog';
@@ -27,6 +27,8 @@ interface DropHint {
 type DialogState =
   | { kind: 'plotline-new' }
   | { kind: 'plotline-edit'; item: PlotlineLeaf }
+  | { kind: 'series-plotline-new' }
+  | { kind: 'series-plotline-edit'; item: SeriesPlotlineView }
   | { kind: 'act-new'; plotlineId: number }
   | { kind: 'act-edit'; item: ActLeaf }
   | { kind: 'chapter-new'; actId: number }
@@ -84,6 +86,10 @@ export default function StructureTab({ book, onOpenScene }: StructureTabProps) {
   const [showKeyPoints, setShowKeyPoints] = useState(true);
   const [dialog, setDialog] = useState<DialogState>(null);
 
+  // '[v9] Серийная база знаний': сквозные сюжетные линии серии (без актов).
+  const seriesId = book.series_id ?? null;
+  const [seriesPlotlines, setSeriesPlotlines] = useState<SeriesPlotlineView[]>([]);
+
   const dragRef = useRef<DragItem | null>(null);
   const [dragging, setDragging] = useState<DragItem | null>(null);
   const [dropHint, setDropHint] = useState<DropHint | null>(null);
@@ -119,6 +125,24 @@ export default function StructureTab({ book, onOpenScene }: StructureTabProps) {
     setLoading(true);
     void reload();
   }, [reload]);
+
+  // '[v9]' Загрузка сквозных сюжетных линий серии (если серия есть).
+  const reloadSeries = useCallback(async () => {
+    if (seriesId == null) {
+      setSeriesPlotlines([]);
+      return;
+    }
+    try {
+      const pls = await api.listSeriesPlotlines(seriesId);
+      setSeriesPlotlines(pls);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }, [seriesId]);
+
+  useEffect(() => {
+    void reloadSeries();
+  }, [reloadSeries]);
 
   const toggle = (key: string) =>
     setExpanded((prev) => {
@@ -315,6 +339,41 @@ export default function StructureTab({ book, onOpenScene }: StructureTabProps) {
             onSubmit={async (v) => {
               await api.updatePlotline(dialog.item.id, v.name, v.description);
               await reload();
+            }}
+            onClose={close}
+          />
+        );
+      // '[v9] Серийная база знаний': сквозные линии серии (без актов).
+      case 'series-plotline-new':
+        return (
+          <FormDialog
+            key="s-pl-new"
+            title="Новая сюжетная линия серии"
+            submitLabel="Создать"
+            fields={[
+              { name: 'name', label: 'Название', kind: 'text', value: '', placeholder: 'Например: сквозная линия цикла…', hint: 'Оставьте пустым — имя будет создано автоматически' },
+              { name: 'description', label: 'Описание', kind: 'textarea', value: '', placeholder: 'Суть линии, конфликт, участники', hint: 'Линия серии видна в контексте ИИ всех книг цикла' }
+            ]}
+            onSubmit={async (v) => {
+              if (seriesId != null) await api.createSeriesPlotline(seriesId, v.name, v.description);
+              await reloadSeries();
+            }}
+            onClose={close}
+          />
+        );
+      case 'series-plotline-edit':
+        return (
+          <FormDialog
+            key={`s-pl-edit-${dialog.item.id}`}
+            title="Сюжетная линия серии"
+            submitLabel="Сохранить"
+            fields={[
+              { name: 'name', label: 'Название', kind: 'text', value: dialog.item.name },
+              { name: 'description', label: 'Описание', kind: 'textarea', value: dialog.item.description ?? '' }
+            ]}
+            onSubmit={async (v) => {
+              await api.updatePlotline(dialog.item.id, v.name, v.description);
+              await reloadSeries();
             }}
             onClose={close}
           />
@@ -857,6 +916,61 @@ export default function StructureTab({ book, onOpenScene }: StructureTabProps) {
       </div>
 
       {error && <p className="status-err">{error}</p>}
+
+      {/* '[v9] Серийная база знаний': сквозные сюжетные линии серии. */}
+      {seriesId != null && (
+        <div className="card structure-series">
+          <div className="row row--between">
+            <span className="panel-hint">
+              Сюжетные линии серии «{book.series_name ?? ''}» — сквозные для всех книг цикла и
+              попадают в контекст ИИ каждой книги. Без актов, глав и сцен.
+            </span>
+            <button
+              type="button"
+              className="btn btn--small"
+              disabled={seriesId == null}
+              onClick={() => setDialog({ kind: 'series-plotline-new' })}
+            >
+              + Линия серии
+            </button>
+          </div>
+          {seriesPlotlines.length === 0 ? (
+            <p className="placeholder-note">Сквозных линий серии пока нет.</p>
+          ) : (
+            seriesPlotlines.map((pl) => (
+              <div className="rel-row" key={pl.id}>
+                <span className="rel-row__text">
+                  {pl.name}
+                  {pl.description && <span className="rel-row__note">{pl.description}</span>}
+                </span>
+                <RowMenu
+                  label={pl.name}
+                  items={[
+                    {
+                      label: 'Изменить…',
+                      onClick: () => setDialog({ kind: 'series-plotline-edit', item: pl })
+                    },
+                    {
+                      label: 'Удалить…',
+                      danger: true,
+                      onClick: () =>
+                        setDialog({
+                          kind: 'delete',
+                          title: 'Удалить сюжетную линию серии?',
+                          message: `Линия серии «${pl.name}» будет удалена. Это действие необратимо.`,
+                          run: async () => {
+                            await api.deletePlotline(pl.id);
+                            await reloadSeries();
+                          }
+                        })
+                    }
+                  ]}
+                />
+              </div>
+            ))
+          )}
+        </div>
+      )}
 
       {!tree || tree.plotlines.length === 0 ? (
         <div className="card">
