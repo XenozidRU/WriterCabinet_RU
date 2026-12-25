@@ -465,7 +465,7 @@ export default function EditorScreen({ book, initialSceneId, onBack, onOpenStruc
             <div className="card">
               <h2>В книге пока нет сцен</h2>
               <p className="placeholder-note">
-                Сначала постройте структуру: сюжетные линии → акты → главы → сцены. Сцены появятся здесь как блоки
+                Сначала постройте структуру: события → акты → главы → сцены. Сцены появятся здесь как блоки
                 текста.
               </p>
               <div className="row">

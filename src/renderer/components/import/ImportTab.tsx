@@ -65,6 +65,8 @@ export default function ImportTab({ book }: ImportTabProps) {
   const [progress, setProgress] = useState<ProgressInfo | null>(null);
   const [draftOpen, setDraftOpen] = useState(false);
   const [draft, setDraft] = useState<ImportDraft | null>(null);
+  // '[v10] Решение №30': сопоставление позиций черновика с книгой/циклом.
+  const [draftMatches, setDraftMatches] = useState<api.ImportDraftMatches | null>(null);
   const [applyingDraft, setApplyingDraft] = useState(false);
   // WP-A: провайдер, который будет выполнять задачи анализа (показываем до запуска).
   const [taskProvider, setTaskProvider] = useState<api.ImportTaskProviderInfo | null>(null);
@@ -248,7 +250,16 @@ export default function ImportTab({ book }: ImportTabProps) {
         setError('Черновик не найден — запустите анализ книги.');
         return;
       }
+      // '[v10] Решение №30': позаказный выбор доступен с сопоставлением
+      // позиций с книгой и циклом; при ошибке — старый групповый режим.
+      let matches: api.ImportDraftMatches | null = null;
+      try {
+        matches = await api.getImportDraftMatches(book.id);
+      } catch {
+        matches = null;
+      }
       setDraft(d);
+      setDraftMatches(matches);
       setDraftOpen(true);
     } catch (e) {
       setError(dialogError(e));
@@ -265,17 +276,30 @@ export default function ImportTab({ book }: ImportTabProps) {
       if (res.categories || res.elements)
         parts.push(`мир: ${res.categories} категорий / ${res.elements} элементов`);
       if (res.characters) parts.push(`персонажи: ${res.characters}`);
-      if (res.plotlines) parts.push(`сюжетные линии: ${res.plotlines}`);
+      if (res.plotlines) parts.push(`события: ${res.plotlines}`);
       // Обновление существующих сущностей (замечание заказчика 21.12.2026).
       const upd = res.updated;
       const updParts: string[] = [];
       if (upd?.concept) updParts.push(`концепция: ${upd.concept}`);
       if (upd?.elements) updParts.push(`элементы мира: ${upd.elements}`);
       if (upd?.characters) updParts.push(`персонажи: ${upd.characters}`);
-      if (upd?.plotlines) updParts.push(`сюжетные линии: ${upd.plotlines}`);
+      if (upd?.plotlines) updParts.push(`события: ${upd.plotlines}`);
+      // '[v10] Решение №30': сквозные данные цикла.
+      const ser = res.series;
+      const serParts: string[] = [];
+      if (ser) {
+        if (ser.elements) serParts.push(`элементы мира: ${ser.elements}`);
+        if (ser.characters) serParts.push(`персонажи: ${ser.characters}`);
+        if (ser.plotlines) serParts.push(`события: ${ser.plotlines}`);
+        const su = ser.updated;
+        if (su?.characters) serParts.push(`обновлено персонажей: ${su.characters}`);
+        if (su?.elements) serParts.push(`обновлено элементов: ${su.elements}`);
+        if (su?.plotlines) serParts.push(`обновлено событий: ${su.plotlines}`);
+      }
       setNotice(
         `Черновик записан в книгу${parts.length ? ` (${parts.join('; ')})` : ''}.` +
           (updParts.length ? ` Обновлено существующих: ${updParts.join('; ')}.` : '') +
+          (serParts.length ? ` Сквозные данные цикла: ${serParts.join('; ')}.` : '') +
           (res.skipped.length ? ` Пропущено: ${res.skipped.join('; ')}.` : '')
       );
       setDraftOpen(false);
@@ -323,7 +347,7 @@ export default function ImportTab({ book }: ImportTabProps) {
       setNotice(
         `Создано глав: ${res.chapters}, сцен: ${res.scenes}.` +
           (res.replaced ? ' Существующая структура заменена (бэкап сохранён).' : '') +
-          (res.plotlines > 0 ? ` Сюжетные линии сохранены: ${res.plotlines}.` : '')
+          (res.plotlines > 0 ? ` События сохранены: ${res.plotlines}.` : '')
       );
       setChaptersOpen(false);
       await reload();
@@ -533,7 +557,7 @@ export default function ImportTab({ book }: ImportTabProps) {
         <h3 className="import__card-title">Шаг 2. Проанализируйте книгу</h3>
         <p className="panel-hint">
           ИИ прочитает книгу частями и составит черновик базы знаний: концепцию, основы мира,
-          персонажей и сюжетные линии. Черновик можно просмотреть и записать в книгу только
+          персонажей и события. Черновик можно просмотреть и записать в книгу только
           после подтверждения.
         </p>
         {/* WP-A: какой провайдер выполнит анализ (видно до запуска). */}
@@ -577,7 +601,7 @@ export default function ImportTab({ book }: ImportTabProps) {
           <p className="panel-hint">
             В черновике: концепция — {state.draft.conceptFields} полей; мир — {state.draft.categories}{' '}
             категорий / {state.draft.elements} элементов; персонажей — {state.draft.characters};
-            сюжетных линий — {state.draft.plotlines}.
+            событий — {state.draft.plotlines}.
           </p>
         )}
         {/* WP-D: отчёт проверки полноты последнего анализа. */}
@@ -585,7 +609,7 @@ export default function ImportTab({ book }: ImportTabProps) {
           <p className="panel-hint">
             Проверка полноты: сверено групп — {completenessReport.batches};{' '}
             {completenessReport.supplemented
-              ? `дополнено: персонажей — ${completenessReport.characters}, категорий — ${completenessReport.categories} (${completenessReport.elements} элементов), сюжетных линий — ${completenessReport.plotlines}${completenessReport.conceptFields ? `, полей концепции — ${completenessReport.conceptFields}` : ''}.`
+              ? `дополнено: персонажей — ${completenessReport.characters}, категорий — ${completenessReport.categories} (${completenessReport.elements} элементов), событий — ${completenessReport.plotlines}${completenessReport.conceptFields ? `, полей концепции — ${completenessReport.conceptFields}` : ''}.`
               : 'пропусков не найдено.'}
           </p>
         )}
@@ -617,7 +641,7 @@ export default function ImportTab({ book }: ImportTabProps) {
         <h3 className="import__card-title">Шаг 4. Разбейте главы на сцены</h3>
         <p className="panel-hint">
           Выберите главы — ИИ разобьёт их текст на сцены с названиями, синопсисами и назначением
-          сюжетной линии. После предпросмотра сцены заменяют текущее содержимое глав (бэкап
+          события. После предпросмотра сцены заменяют текущее содержимое глав (бэкап
           сохраняется).
         </p>
         {chapterOptions.length === 0 ? (
@@ -761,6 +785,7 @@ export default function ImportTab({ book }: ImportTabProps) {
       {draftOpen && draft && (
         <DraftPreviewDialog
           draft={draft}
+          matches={draftMatches}
           applying={applyingDraft}
           onApply={(sel) => void applyDraft(sel)}
           onClose={() => setDraftOpen(false)}
@@ -784,7 +809,7 @@ export default function ImportTab({ book }: ImportTabProps) {
             <>
               В книге уже есть структура ({state?.counts.chapters ?? 0} глав, {state?.counts.scenes ?? 0}{' '}
               сцен). Текущие сцены будут удалены и заменены сценами из импортированного текста.
-              Перед удалением бэкап сохраняется в служебной памяти книги. Сюжетные линии сохраняются.
+              Перед удалением бэкап сохраняется в служебной памяти книги. События сохраняются.
               Продолжить?
             </>
           }

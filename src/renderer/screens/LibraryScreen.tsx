@@ -328,7 +328,7 @@ function DeleteSeriesDialog({
           Вместе с серией будут безвозвратно удалены её серийные сущности:{' '}
           {stats.characters > 0 && <>персонажей — {stats.characters}; </>}
           {stats.elements > 0 && <>элементов мира — {stats.elements}; </>}
-          {stats.plotlines > 0 && <>сюжетных линий — {stats.plotlines}; </>}
+          {stats.plotlines > 0 && <>событий — {stats.plotlines}; </>}
           {stats.relationships > 0 && <>связей — {stats.relationships}.</>}
         </p>
       )}

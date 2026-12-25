@@ -227,14 +227,14 @@ function getBookStructure(bookId) {
   return { plotlines: result };
 }
 
-// --- Сюжетные линии -------------------------------------------------------------
+// --- События (пользовательское название сущности plotline, решение №30) ------
 
 function createPlotline(bookId, name, description) {
   requireReady();
   const bid = Number(bookId);
   if (!getBook(bid)) throw new Error('Книга не найдена');
   const count = dbh.prepare('SELECT COUNT(*) AS c FROM plotline WHERE book_id = ?').get(bid).c;
-  const title = optionalName(name, 'Сюжетная линия') || `Линия ${count + 1}`;
+  const title = optionalName(name, 'Событие') || `Событие ${count + 1}`;
   const desc = cleanText(description, 'Описание');
   const info = dbh
     .prepare('INSERT INTO plotline (book_id, name, description, sort_order) VALUES (?, ?, ?, ?)')
@@ -246,10 +246,10 @@ function createPlotline(bookId, name, description) {
 function updatePlotline(id, name, description) {
   requireReady();
   const existing = dbh.prepare('SELECT * FROM plotline WHERE id = ?').get(Number(id));
-  if (!existing) throw new Error('Сюжетная линия не найдена');
+  if (!existing) throw new Error('Событие не найдено');
   dbh
     .prepare('UPDATE plotline SET name = ?, description = ? WHERE id = ?')
-    .run(cleanName(name, 'Сюжетная линия'), cleanText(description, 'Описание'), existing.id);
+    .run(cleanName(name, 'Событие'), cleanText(description, 'Описание'), existing.id);
   touchBook(existing.book_id);
   return dbh
     .prepare('SELECT id, name, description, sort_order FROM plotline WHERE id = ?')
@@ -260,7 +260,7 @@ function deletePlotline(id) {
   requireReady();
   const pid = Number(id);
   const row = dbh.prepare('SELECT book_id FROM plotline WHERE id = ?').get(pid);
-  if (!row) throw new Error('Сюжетная линия не найдена');
+  if (!row) throw new Error('Событие не найдено');
   // WP14: до каскада собираем главы линии — хук чистит их аудио-файлы.
   const chIds = dbh
     .prepare('SELECT c.id FROM chapter c JOIN act a ON c.act_id = a.id WHERE a.plotline_id = ?')
@@ -290,7 +290,7 @@ function createSeriesPlotline(seriesId, name, description) {
   const sid = Number(seriesId);
   if (!getSeries(sid)) throw new Error('Серия не найдена');
   const count = dbh.prepare('SELECT COUNT(*) AS c FROM plotline WHERE series_id = ?').get(sid).c;
-  const title = optionalName(name, 'Сюжетная линия серии') || `Линия ${count + 1}`;
+  const title = optionalName(name, 'Событие цикла') || `Событие ${count + 1}`;
   const desc = cleanText(description, 'Описание');
   const info = dbh
     .prepare('INSERT INTO plotline (series_id, name, description, sort_order) VALUES (?, ?, ?, ?)')
@@ -300,12 +300,70 @@ function createSeriesPlotline(seriesId, name, description) {
     .get(info.lastInsertRowid);
 }
 
+// --- Копирование событий между областями (решение №30, 26.12.2026) -----------
+// Копия события (линии) — независимая строка в целевой области: название +
+// описание. У копии в цикле актов/глав/сцен нет (серийная линия — сквозная),
+// у копии в книге акты заводятся вручную. Копирование — только между книгой
+// и ЕЁ серией; событие с тем же именем в целевой области — ошибка.
+
+function normKey(value) {
+  return String(value ?? '')
+    .replace(/ё/g, 'е')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+/** Книжное событие (линия) → копия в серию (сквозное событие цикла). */
+function copyPlotlineToSeries(plotlineId) {
+  requireReady();
+  const pl = dbh.prepare('SELECT * FROM plotline WHERE id = ?').get(Number(plotlineId));
+  if (!pl) throw new Error('Событие не найдено');
+  if (pl.series_id != null) throw new Error('Событие уже относится к циклу');
+  const book = dbh.prepare('SELECT id, series_id FROM book WHERE id = ?').get(pl.book_id);
+  if (!book || book.series_id == null) throw new Error('Книга не входит в цикл');
+  const dup = dbh
+    .prepare('SELECT id, name FROM plotline WHERE series_id = ?')
+    .all(book.series_id)
+    .find((r) => normKey(r.name) === normKey(pl.name));
+  if (dup) throw new Error(`В цикле уже есть событие «${pl.name}»`);
+  const info = dbh
+    .prepare('INSERT INTO plotline (series_id, name, description, sort_order) VALUES (?, ?, ?, ?)')
+    .run(book.series_id, pl.name, pl.description, nextSortOrder('plotline', 'series_id', book.series_id));
+  return dbh
+    .prepare('SELECT id, series_id, name, description, sort_order FROM plotline WHERE id = ?')
+    .get(info.lastInsertRowid);
+}
+
+/** Серийное событие (линия) → копия в книгу цикла. */
+function copySeriesPlotlineToBook(plotlineId, bookId) {
+  requireReady();
+  const pl = dbh.prepare('SELECT * FROM plotline WHERE id = ?').get(Number(plotlineId));
+  if (!pl) throw new Error('Событие не найдено');
+  if (pl.series_id == null) throw new Error('Событие уже относится к книге');
+  const book = dbh.prepare('SELECT id, series_id FROM book WHERE id = ?').get(Number(bookId));
+  if (!book) throw new Error('Книга не найдена');
+  if (book.series_id !== pl.series_id) throw new Error('Книга не входит в цикл этого события');
+  const dup = dbh
+    .prepare('SELECT id, name FROM plotline WHERE book_id = ?')
+    .all(book.id)
+    .find((r) => normKey(r.name) === normKey(pl.name));
+  if (dup) throw new Error(`В книге уже есть событие «${pl.name}»`);
+  const info = dbh
+    .prepare('INSERT INTO plotline (book_id, name, description, sort_order) VALUES (?, ?, ?, ?)')
+    .run(book.id, pl.name, pl.description, nextSortOrder('plotline', 'book_id', book.id));
+  touchBook(book.id);
+  return dbh
+    .prepare('SELECT id, name, description, sort_order FROM plotline WHERE id = ?')
+    .get(info.lastInsertRowid);
+}
+
 // --- Акты ------------------------------------------------------------------------
 
 function createAct(plotlineId, name) {
   requireReady();
   const pl = dbh.prepare('SELECT * FROM plotline WHERE id = ?').get(Number(plotlineId));
-  if (!pl) throw new Error('Сюжетная линия не найдена');
+  if (!pl) throw new Error('Событие не найдено');
   const count = dbh.prepare('SELECT COUNT(*) AS c FROM act WHERE plotline_id = ?').get(pl.id).c;
   const title = optionalName(name, 'Акт') || `Акт ${count + 1}`;
   const info = dbh
@@ -551,8 +609,8 @@ function createKeyPoint(chapterId, plotlineId, title, description) {
   const ch = dbh.prepare('SELECT * FROM chapter WHERE id = ?').get(Number(chapterId));
   if (!ch) throw new Error('Глава не найдена');
   const pl = dbh.prepare('SELECT * FROM plotline WHERE id = ?').get(Number(plotlineId));
-  if (!pl) throw new Error('Сюжетная линия не найдена');
-  if (pl.book_id !== ch.book_id) throw new Error('Сюжетная линия принадлежит другой книге');
+  if (!pl) throw new Error('Событие не найдено');
+  if (pl.book_id !== ch.book_id) throw new Error('Событие принадлежит другой книге');
   const count = dbh.prepare('SELECT COUNT(*) AS c FROM key_point WHERE chapter_id = ?').get(ch.id).c;
   const head = optionalName(title, 'Ключевая точка') || `Веха ${count + 1}`;
   const desc = cleanText(description, 'Описание');
@@ -572,8 +630,8 @@ function updateKeyPoint(id, title, description, plotlineId) {
   let plId = existing.plotline_id;
   if (plotlineId != null && Number(plotlineId) !== existing.plotline_id) {
     const pl = dbh.prepare('SELECT * FROM plotline WHERE id = ?').get(Number(plotlineId));
-    if (!pl) throw new Error('Сюжетная линия не найдена');
-    if (pl.book_id !== existing.book_id) throw new Error('Сюжетная линия принадлежит другой книге');
+    if (!pl) throw new Error('Событие не найдено');
+    if (pl.book_id !== existing.book_id) throw new Error('Событие принадлежит другой книге');
     plId = pl.id;
   }
   dbh
@@ -709,6 +767,11 @@ function registerIpc(ipcMain) {
   ipcMain.handle('plotline:create-series', (_e, seriesId, name, description) =>
     createSeriesPlotline(seriesId, name, description)
   );
+  // '[v10] Копирование карточек (решение №30)'
+  ipcMain.handle('plotline:copy-to-series', (_e, plotlineId) => copyPlotlineToSeries(plotlineId));
+  ipcMain.handle('plotline:copy-series-to-book', (_e, plotlineId, bookId) =>
+    copySeriesPlotlineToBook(plotlineId, bookId)
+  );
 
   ipcMain.handle('act:create', (_e, plotlineId, name) => createAct(plotlineId, name));
   ipcMain.handle('act:update', (_e, id, name) => updateAct(id, name));
@@ -753,6 +816,8 @@ module.exports = {
   deletePlotline,
   listSeriesPlotlines,
   createSeriesPlotline,
+  copyPlotlineToSeries,
+  copySeriesPlotlineToBook,
   createAct,
   updateAct,
   deleteAct,

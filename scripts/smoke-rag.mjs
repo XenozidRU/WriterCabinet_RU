@@ -190,7 +190,7 @@ try {
   check('syncBook: у изменённой сцены ровно свои чанки (без дублей)', sc1ChunkCount === sync3.chunks, `чанков сцены: ${sc1ChunkCount}`);
 
   // --- 7. Поиск: KNN, книга, лимит, размерность --------------------------------
-  const path1 = 'Линия 1 / Акт 1 / Глава 1 / Встреча';
+  const path1 = 'Событие 1 / Акт 1 / Глава 1 / Встреча';
   const full1 = `Встреча\nЗавязка\n${content1b}`;
   const qVec = emb(`${path1}\n${full1}`, 8); // тот же текст, что уходит в эмбеддинг чанка
   const found = rag.search(book1.id, qVec, 3);
@@ -203,7 +203,7 @@ try {
 
   // Фильтр по книге: индексируем книгу 2 и ищем в книге 1 вектором из книги 2.
   await rag.syncBook(book2.id, mockEmbedder(8));
-  const path3 = 'Линия 1 / Акт 1 / Глава 1 / Шторм';
+  const path3 = 'Событие 1 / Акт 1 / Глава 1 / Шторм';
   const full3 = `Шторм\nКульминация\n${content3}`;
   const qVec3 = emb(`${path3}\n${full3}`, 8);
   const crossBook = rag.search(book1.id, qVec3, 5);
@@ -260,7 +260,7 @@ try {
   check('dim change: таблица пересоздана, сцены переиндексированы', syncDim16.indexed >= 1 && st16.scenes >= 1, JSON.stringify(syncDim16));
   const st16b = dbh.prepare('SELECT COUNT(*) AS c FROM rag_chunk WHERE book_id = ?').get(book1.id).c;
   check('dim change: старый индекс очищен, чанки только новой размерности', st16b === st16.chunks && st16b > 0);
-  const q16 = emb(`Линия 1 / Акт 1 / Глава 1 / Дорога\nДорога\nФинал\nДорога уходила вверх, к крепости, и ветер несёт запах дождя.`, 16);
+  const q16 = emb(`Событие 1 / Акт 1 / Глава 1 / Дорога\nДорога\nФинал\nДорога уходила вверх, к крепости, и ветер несёт запах дождя.`, 16);
   const found16 = rag.search(book1.id, q16, 2);
   check('dim change: поиск новой размерностью работает', found16.length > 0 && found16[0].sceneId === sc4.id);
 

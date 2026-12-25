@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  copySeriesWorldElementToBook,
+  copyWorldElementToSeries,
   createSeriesWorldCategory,
   createSeriesWorldElement,
   createWorldCategory,
@@ -20,6 +22,7 @@ import {
   type WorldData,
   type WorldElementView
 } from '../../api';
+import CopyToBookDialog from '../CopyToBookDialog';
 import RowMenu from '../RowMenu';
 import { ConfirmDialog, FormDialog } from '../structure/StructureDialogs';
 
@@ -53,6 +56,9 @@ export default function WorldTab({ book }: WorldTabProps) {
   // Диалоги: категория (создание/переименование), удаление.
   const [categoryDialog, setCategoryDialog] = useState<{ mode: 'create' } | { mode: 'rename'; category: WorldCategoryView } | null>(null);
   const [confirm, setConfirm] = useState<{ kind: 'element'; element: WorldElementView } | { kind: 'category'; category: WorldCategoryView } | null>(null);
+  // '[v10] Копирование карточек (решение №30)': элемент → книга цикла.
+  const [copyEl, setCopyEl] = useState<WorldElementView | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
   // Drag-and-drop сортировка (как в WP3): только при фильтре «Все».
   const dragRef = useRef<number | null>(null);
@@ -325,6 +331,7 @@ export default function WorldTab({ book }: WorldTabProps) {
       </div>
 
       {error && <p className="status-err">{error}</p>}
+      {notice && !error && <p className="status-ok">{notice}</p>}
 
       {/* Фильтр по категориям */}
       <div className="world-categories" role="tablist" aria-label="Категории мира">
@@ -464,6 +471,30 @@ export default function WorldTab({ book }: WorldTabProps) {
                     items={[
                       { label: isExpanded ? 'Свернуть элемент' : 'Развернуть элемент', onClick: () => toggleExpand(el.id) },
                       { label: 'Переименовать', onClick: () => startRename(el) },
+                      // '[v10] Решение №30': копирование карточки между областями.
+                      ...(scope === 'book' && seriesId != null
+                        ? [
+                            {
+                              label: 'Скопировать в цикл',
+                              onClick: () =>
+                                void run(async () => {
+                                  const c = await copyWorldElementToSeries(el.id);
+                                  setNotice(`Элемент «${c.title}» скопирован в сквозные данные цикла.`);
+                                })
+                            }
+                          ]
+                        : []),
+                      ...(scope === 'series' && seriesId != null
+                        ? [
+                            {
+                              label: 'Скопировать в книгу…',
+                              onClick: () => {
+                                setNotice(null);
+                                setCopyEl(el);
+                              }
+                            }
+                          ]
+                        : []),
                       {
                         label: 'Удалить элемент',
                         danger: true,
@@ -567,6 +598,25 @@ export default function WorldTab({ book }: WorldTabProps) {
           submitLabel={categoryDialog.mode === 'create' ? 'Создать' : 'Сохранить'}
           onSubmit={submitCategoryDialog}
           onClose={() => setCategoryDialog(null)}
+        />
+      )}
+
+      {/* '[v10] Копирование карточек (решение №30)': выбор книги при копировании из цикла */}
+      {copyEl && seriesId != null && (
+        <CopyToBookDialog
+          title="Скопировать элемент мира в книгу"
+          itemName={copyEl.title || 'Без названия'}
+          seriesId={seriesId}
+          currentBookId={bookId}
+          busy={busy}
+          onPick={(bid) =>
+            void run(async () => {
+              const c = await copySeriesWorldElementToBook(copyEl.id, bid);
+              setNotice(`Элемент «${c.title}» скопирован в книгу.`);
+              setCopyEl(null);
+            })
+          }
+          onClose={() => setCopyEl(null)}
         />
       )}
 

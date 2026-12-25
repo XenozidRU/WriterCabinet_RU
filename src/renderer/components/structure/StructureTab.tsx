@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { BookView, StructureTree, PlotlineLeaf, ActLeaf, ChapterLeaf, SceneLeaf, KeyPointView, SeriesPlotlineView } from '../../api';
 import * as api from '../../api';
+import CopyToBookDialog from '../CopyToBookDialog';
 import { FormDialog, ConfirmDialog } from './StructureDialogs';
 import VersionsDialog from '../VersionsDialog';
 import RowMenu from '../RowMenu';
@@ -72,6 +73,16 @@ function insertAt(list: number[], itemId: number, targetId: number, position: 'b
 
 // Контекстное меню — общий компонент components/RowMenu.tsx.
 
+// '[v10] Копирование карточек (решение №30)': нормализация имени для затенения
+// серийного события книжным-тёзкой (реестр, Ё→Е, пробелы — как в main).
+function normKey(value: string): string {
+  return String(value ?? '')
+    .replace(/ё/g, 'е')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
 interface StructureTabProps {
   book: BookView;
   /** «Просмотреть текст» — открыть редактор на сцене. */
@@ -89,6 +100,8 @@ export default function StructureTab({ book, onOpenScene }: StructureTabProps) {
   // '[v9] Серийная база знаний': сквозные сюжетные линии серии (без актов).
   const seriesId = book.series_id ?? null;
   const [seriesPlotlines, setSeriesPlotlines] = useState<SeriesPlotlineView[]>([]);
+  // '[v10] Копирование карточек (решение №30)': событие цикла → книга.
+  const [copySeriesPl, setCopySeriesPl] = useState<SeriesPlotlineView | null>(null);
 
   const dragRef = useRef<DragItem | null>(null);
   const [dragging, setDragging] = useState<DragItem | null>(null);
@@ -143,6 +156,29 @@ export default function StructureTab({ book, onOpenScene }: StructureTabProps) {
   useEffect(() => {
     void reloadSeries();
   }, [reloadSeries]);
+
+  // '[v10] Копирование карточек (решение №30)': книги цикла для копирования
+  // серийного события; выбор — в диалоге CopyToBookDialog.
+  const doCopyPlotlineToSeries = async (pl: PlotlineLeaf) => {
+    try {
+      await api.copyPlotlineToSeries(pl.id);
+      setError(null);
+      await reloadSeries();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const doCopySeriesPlotlineToBook = async (pl: SeriesPlotlineView, targetBookId: number) => {
+    try {
+      await api.copySeriesPlotlineToBook(pl.id, targetBookId);
+      setCopySeriesPl(null);
+      setError(null);
+      await reload();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
 
   const toggle = (key: string) =>
     setExpanded((prev) => {
@@ -313,11 +349,11 @@ export default function StructureTab({ book, onOpenScene }: StructureTabProps) {
         return (
           <FormDialog
             key="pl-new"
-            title="Новая сюжетная линия"
+            title="Новое событие"
             submitLabel="Создать"
             fields={[
-              { name: 'name', label: 'Название', kind: 'text', value: '', placeholder: 'Например: линия героя…', hint: 'Оставьте пустым — имя будет создано автоматически' },
-              { name: 'description', label: 'Описание', kind: 'textarea', value: '', placeholder: 'Суть линии, конфликт, участники' }
+              { name: 'name', label: 'Название', kind: 'text', value: '', placeholder: 'Например: похищение героя…', hint: 'Оставьте пустым — имя будет создано автоматически' },
+              { name: 'description', label: 'Описание', kind: 'textarea', value: '', placeholder: 'Суть события, конфликт, участники' }
             ]}
             onSubmit={async (v) => {
               await api.createPlotline(book.id, v.name, v.description);
@@ -330,7 +366,7 @@ export default function StructureTab({ book, onOpenScene }: StructureTabProps) {
         return (
           <FormDialog
             key={`pl-edit-${dialog.item.id}`}
-            title="Сюжетная линия"
+            title="Событие"
             submitLabel="Сохранить"
             fields={[
               { name: 'name', label: 'Название', kind: 'text', value: dialog.item.name },
@@ -348,11 +384,11 @@ export default function StructureTab({ book, onOpenScene }: StructureTabProps) {
         return (
           <FormDialog
             key="s-pl-new"
-            title="Новая сюжетная линия серии"
+            title="Новое событие цикла"
             submitLabel="Создать"
             fields={[
-              { name: 'name', label: 'Название', kind: 'text', value: '', placeholder: 'Например: сквозная линия цикла…', hint: 'Оставьте пустым — имя будет создано автоматически' },
-              { name: 'description', label: 'Описание', kind: 'textarea', value: '', placeholder: 'Суть линии, конфликт, участники', hint: 'Линия серии видна в контексте ИИ всех книг цикла' }
+              { name: 'name', label: 'Название', kind: 'text', value: '', placeholder: 'Например: сквозное событие цикла…', hint: 'Оставьте пустым — имя будет создано автоматически' },
+              { name: 'description', label: 'Описание', kind: 'textarea', value: '', placeholder: 'Суть события, конфликт, участники', hint: 'Событие цикла видно в контексте ИИ всех книг цикла' }
             ]}
             onSubmit={async (v) => {
               if (seriesId != null) await api.createSeriesPlotline(seriesId, v.name, v.description);
@@ -365,7 +401,7 @@ export default function StructureTab({ book, onOpenScene }: StructureTabProps) {
         return (
           <FormDialog
             key={`s-pl-edit-${dialog.item.id}`}
-            title="Сюжетная линия серии"
+            title="Событие цикла"
             submitLabel="Сохранить"
             fields={[
               { name: 'name', label: 'Название', kind: 'text', value: dialog.item.name },
@@ -485,10 +521,10 @@ export default function StructureTab({ book, onOpenScene }: StructureTabProps) {
             fields={[
               { name: 'title', label: 'Название', kind: 'text', value: '', placeholder: 'Веха 1…', hint: 'Оставьте пустым — имя будет создано автоматически' },
               { name: 'description', label: 'Описание', kind: 'textarea', value: '', placeholder: 'Что меняется после этой точки' },
-              { name: 'plotline', label: 'Сюжетная линия', kind: 'select', value: '', options: allPlotlines }
+              { name: 'plotline', label: 'Событие', kind: 'select', value: '', options: allPlotlines }
             ]}
             onSubmit={async (v) => {
-              if (!v.plotline) throw new Error('Выберите сюжетную линию');
+              if (!v.plotline) throw new Error('Выберите событие');
               await api.createKeyPoint(dialog.chapterId, Number(v.plotline), v.title, v.description);
               await reload();
             }}
@@ -506,7 +542,7 @@ export default function StructureTab({ book, onOpenScene }: StructureTabProps) {
               { name: 'description', label: 'Описание', kind: 'textarea', value: dialog.item.description ?? '' },
               {
                 name: 'plotline',
-                label: 'Сюжетная линия',
+                label: 'Событие',
                 kind: 'select',
                 value: String(dialog.item.plotline_id),
                 options: allPlotlines
@@ -830,7 +866,7 @@ export default function StructureTab({ book, onOpenScene }: StructureTabProps) {
             type="button"
             className="tree-row__expander"
             aria-expanded={open}
-            aria-label={open ? 'Свернуть линию' : 'Развернуть линию'}
+            aria-label={open ? 'Свернуть событие' : 'Развернуть событие'}
             onClick={() => toggle(`pl:${pl.id}`)}
           >
             {open ? '▼' : '▶'}
@@ -858,14 +894,18 @@ export default function StructureTab({ book, onOpenScene }: StructureTabProps) {
             items={[
               { label: 'Изменить…', onClick: () => setDialog({ kind: 'plotline-edit', item: pl }) },
               { label: 'Добавить акт', onClick: () => setDialog({ kind: 'act-new', plotlineId: pl.id }) },
+              // '[v10] Решение №30': копия события в сквозные данные цикла.
+              ...(seriesId != null
+                ? [{ label: 'Скопировать в цикл', onClick: () => void doCopyPlotlineToSeries(pl) }]
+                : []),
               {
                 label: 'Удалить…',
                 danger: true,
                 onClick: () =>
                   setDialog({
                     kind: 'delete',
-                    title: 'Удалить сюжетную линию?',
-                    message: `Сюжетная линия «${pl.name}» будет удалена вместе со всеми актами, главами, сценами и их версиями. Это действие необратимо.`,
+                    title: 'Удалить событие?',
+                    message: `Событие «${pl.name}» будет удалено вместе со всеми актами, главами, сценами и их версиями. Это действие необратимо.`,
                     run: async () => {
                       await api.deletePlotline(pl.id);
                       await reload();
@@ -879,6 +919,13 @@ export default function StructureTab({ book, onOpenScene }: StructureTabProps) {
       </div>
     );
   };
+
+  // '[v10] Решение №30': книжные события затеняют одноимённые события цикла —
+  // в списке серии тёзки не показываются (в контексте ИИ их фильтрует main).
+  const visibleSeriesPlotlines = useMemo(() => {
+    const bookKeys = new Set((tree?.plotlines ?? []).map((p) => normKey(p.name)));
+    return seriesPlotlines.filter((pl) => !bookKeys.has(normKey(pl.name)));
+  }, [tree, seriesPlotlines]);
 
   // --- Основной рендер ---------------------------------------------------------
 
@@ -894,7 +941,7 @@ export default function StructureTab({ book, onOpenScene }: StructureTabProps) {
     <div className="structure">
       <div className="structure__toolbar">
         <button type="button" className="btn btn--small" onClick={() => setDialog({ kind: 'plotline-new' })}>
-          + Сюжетная линия
+          + Событие
         </button>
         <button
           type="button"
@@ -922,7 +969,7 @@ export default function StructureTab({ book, onOpenScene }: StructureTabProps) {
         <div className="card structure-series">
           <div className="row row--between">
             <span className="panel-hint">
-              Сюжетные линии серии «{book.series_name ?? ''}» — сквозные для всех книг цикла и
+              События цикла «{book.series_name ?? ''}» — сквозные для всех книг цикла и
               попадают в контекст ИИ каждой книги. Без актов, глав и сцен.
             </span>
             <button
@@ -931,13 +978,13 @@ export default function StructureTab({ book, onOpenScene }: StructureTabProps) {
               disabled={seriesId == null}
               onClick={() => setDialog({ kind: 'series-plotline-new' })}
             >
-              + Линия серии
+              + Событие цикла
             </button>
           </div>
-          {seriesPlotlines.length === 0 ? (
-            <p className="placeholder-note">Сквозных линий серии пока нет.</p>
+          {visibleSeriesPlotlines.length === 0 ? (
+            <p className="placeholder-note">Сквозных событий цикла пока нет.</p>
           ) : (
-            seriesPlotlines.map((pl) => (
+            visibleSeriesPlotlines.map((pl) => (
               <div className="rel-row" key={pl.id}>
                 <span className="rel-row__text">
                   {pl.name}
@@ -950,14 +997,22 @@ export default function StructureTab({ book, onOpenScene }: StructureTabProps) {
                       label: 'Изменить…',
                       onClick: () => setDialog({ kind: 'series-plotline-edit', item: pl })
                     },
+                    // '[v10] Решение №30': копия события в книгу цикла.
+                    {
+                      label: 'Скопировать в книгу…',
+                      onClick: () => {
+                        setError(null);
+                        setCopySeriesPl(pl);
+                      }
+                    },
                     {
                       label: 'Удалить…',
                       danger: true,
                       onClick: () =>
                         setDialog({
                           kind: 'delete',
-                          title: 'Удалить сюжетную линию серии?',
-                          message: `Линия серии «${pl.name}» будет удалена. Это действие необратимо.`,
+                          title: 'Удалить событие цикла?',
+                          message: `Событие цикла «${pl.name}» будет удалено. Это действие необратимо.`,
                           run: async () => {
                             await api.deletePlotline(pl.id);
                             await reloadSeries();
@@ -975,12 +1030,12 @@ export default function StructureTab({ book, onOpenScene }: StructureTabProps) {
       {!tree || tree.plotlines.length === 0 ? (
         <div className="card">
           <p className="placeholder-note">
-            Структура пока пуста. Создайте сюжетную линию — внутри неё появятся акты, главы и
+            Структура пока пуста. Создайте событие — внутри него появятся акты, главы и
             сцены (ТЗ 5.1.5).
           </p>
           <div className="row">
             <button type="button" className="btn" onClick={() => setDialog({ kind: 'plotline-new' })}>
-              Создать сюжетную линию
+              Создать событие
             </button>
           </div>
         </div>
@@ -991,6 +1046,19 @@ export default function StructureTab({ book, onOpenScene }: StructureTabProps) {
       )}
 
       {renderDialog()}
+
+      {/* '[v10] Копирование карточек (решение №30)': выбор книги при копировании события из цикла */}
+      {copySeriesPl && seriesId != null && (
+        <CopyToBookDialog
+          title="Скопировать событие в книгу"
+          itemName={copySeriesPl.name}
+          seriesId={seriesId}
+          currentBookId={book.id}
+          busy={false}
+          onPick={(bid) => void doCopySeriesPlotlineToBook(copySeriesPl, bid)}
+          onClose={() => setCopySeriesPl(null)}
+        />
+      )}
     </div>
   );
 }

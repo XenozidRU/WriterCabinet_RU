@@ -170,7 +170,7 @@ const REDUCE_ANSWER = {
 
 /** Ответ на шаг 4: текст главы режется на 3 сцены; граница 3-й сцены — ложь. */
 function buildSceneAnswer(taskText) {
-  const m = taskText.match(/== Текст главы ==\n([\s\S]*?)\n\n== Сюжетные линии книги ==/);
+  const m = taskText.match(/== Текст главы ==\n([\s\S]*?)\n\n== События книги ==/);
   const text = m ? m[1] : 'Текст главы для разбивки на сцены.';
   const mid = Math.floor(text.length / 2);
   const startText = text.slice(mid, mid + 40).trim();

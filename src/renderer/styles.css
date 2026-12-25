@@ -3980,6 +3980,41 @@ code {
   border-left: 2px solid var(--border);
 }
 
+/* '[v10] Копирование карточек (решение №30)': позаказные строки предпросмотра
+   черновика (чекбоксы «в книгу» / «в цикл» + решение по карточке цикла). */
+.import__item {
+  margin: 8px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.import__item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
+.import__item-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.import__item-modes {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--border) 25%, transparent);
+}
+
 .import__chapter-picker {
   display: flex;
   flex-direction: column;

@@ -163,7 +163,7 @@ function AppSettingsCard() {
       </label>
 
       <label className="field">
-        <span className="field__label">Сюжетных линий на странице</span>
+        <span className="field__label">Событий на странице</span>
         <input
           className="input input--num"
           type="number"
@@ -179,7 +179,7 @@ function AppSettingsCard() {
             const n = Math.round(Number(e.target.value));
             // Отладка №3: диапазон 2–5, по умолчанию 2.
             if (!Number.isFinite(n) || n < 2 || n > 5) {
-              setError('Число линий на стр.: от 2 до 5');
+              setError('Число событий на стр.: от 2 до 5');
               setSettings((s) => (s ? { ...s, plotlines_per_page: 2 } : s));
               return;
             }

@@ -102,6 +102,16 @@ function touchBook(bookId) {
   dbh.prepare('UPDATE book SET title = title WHERE id = ?').run(bookId);
 }
 
+// '[v10] Копирование карточек (решение №30)': нормализация заголовка/имени для
+// проверки дублей в области (реестр, Ё→Е, пробелы — как import.normName).
+function normKey(value) {
+  return String(value ?? '')
+    .replace(/ё/g, 'е')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
 function unlinkAsset(relPath) {
   if (!relPath) return;
   try {
@@ -544,6 +554,153 @@ function removeElementImage(elementId) {
   return getElement(elem.id);
 }
 
+// --- Копирование карточек между областями (решение №30, 26.12.2026) ----------
+// Копия элемента мира — НЕЗАВИСИМАЯ карточка в целевой области: заголовок,
+// описание, флаги и изображение (файл дублируется). Категория в целевой
+// области ищется по нормализованному имени, при отсутствии создаётся.
+// Копирование — только между книгой и ЕЁ серией; элемент с тем же именем в
+// целевой области — ошибка. Исходник остаётся на месте.
+
+/**
+ * Копия ассета изображения (запись + файл) для копии карточки.
+ * @param {number|null} imageId старый image_asset.id
+ * @param {number|null} bookId книга-владелец нового ассета (NULL для серии)
+ * @returns {number|null} новый image_asset.id или NULL, если файла нет
+ */
+function copyImageAsset(imageId, bookId) {
+  if (!imageId) return null;
+  const row = dbh.prepare('SELECT kind, path FROM image_asset WHERE id = ?').get(imageId);
+  if (!row) return null;
+  const abs = path.resolve(assetsDir, row.path);
+  if (!abs.startsWith(path.resolve(assetsDir)) || !fs.existsSync(abs)) return null;
+  const ext = path.extname(abs) || '.bin';
+  const dir = path.posix.dirname(String(row.path).replace(/\\/g, '/'));
+  const rel = path.posix.join(
+    dir === '.' ? '' : dir,
+    `${row.kind}-copy-${crypto.randomBytes(6).toString('hex')}${ext}`
+  );
+  const dest = path.join(assetsDir, rel);
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  fs.copyFileSync(abs, dest);
+  const info = dbh
+    .prepare('INSERT INTO image_asset (book_id, kind, path) VALUES (?, ?, ?)')
+    .run(bookId ?? null, row.kind, rel);
+  return Number(info.lastInsertRowid);
+}
+
+/**
+ * '[v10]' Категория для копии: поиск по нормализованному имени в целевой
+ * области (book_id или series_id), при отсутствии — создание.
+ */
+function ensureCategoryInScope(scopeCol, scopeId, name) {
+  const rows = dbh.prepare(`SELECT id, name FROM world_category WHERE ${scopeCol} = ?`).all(scopeId);
+  const found = rows.find((r) => normKey(r.name) === normKey(name));
+  if (found) return found.id;
+  const next = dbh
+    .prepare(`SELECT COALESCE(MAX(sort_order), -1) + 1 AS n FROM world_category WHERE ${scopeCol} = ?`)
+    .get(scopeId).n;
+  return Number(
+    dbh.prepare(`INSERT INTO world_category (${scopeCol}, name, sort_order) VALUES (?, ?, ?)`).run(
+      scopeId,
+      String(name ?? '').trim() || 'Категория',
+      next
+    ).lastInsertRowid
+  );
+}
+
+/** Книжный элемент мира → копия в серию (сквозной элемент цикла). */
+function copyElementToSeries(elementId) {
+  requireReady();
+  const el = dbh.prepare('SELECT * FROM world_element WHERE id = ?').get(Number(elementId));
+  if (!el) throw new Error('Элемент мира не найден');
+  if (el.series_id != null) throw new Error('Элемент уже относится к циклу');
+  const book = dbh.prepare('SELECT id, series_id FROM book WHERE id = ?').get(el.book_id);
+  if (!book || book.series_id == null) throw new Error('Книга не входит в цикл');
+  const dup = dbh
+    .prepare('SELECT id, title FROM world_element WHERE series_id = ?')
+    .all(book.series_id)
+    .find((r) => normKey(r.title) === normKey(el.title));
+  if (dup) throw new Error(`В цикле уже есть элемент «${el.title}»`);
+
+  const nextOrder = dbh
+    .prepare('SELECT COALESCE(MAX(sort_order), -1) + 1 AS n FROM world_element WHERE series_id = ?')
+    .get(book.series_id).n;
+  const tx = dbh.transaction(() => {
+    let targetCatId = null;
+    if (el.category_id != null) {
+      const cat = dbh.prepare('SELECT name FROM world_category WHERE id = ?').get(el.category_id);
+      if (cat) targetCatId = ensureCategoryInScope('series_id', book.series_id, cat.name);
+    }
+    const newId = Number(
+      dbh
+        .prepare(
+          `INSERT INTO world_element (series_id, category_id, title, body, enabled, image_asset_id, is_draft, sort_order)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          book.series_id,
+          targetCatId,
+          el.title,
+          el.body,
+          el.enabled,
+          copyImageAsset(el.image_asset_id, null),
+          el.is_draft,
+          nextOrder
+        ).lastInsertRowid
+    );
+    return newId;
+  });
+  return getElement(tx());
+}
+
+/** Серийный элемент мира → копия в книгу цикла. */
+function copySeriesElementToBook(elementId, bookId) {
+  requireReady();
+  const el = dbh.prepare('SELECT * FROM world_element WHERE id = ?').get(Number(elementId));
+  if (!el) throw new Error('Элемент мира не найден');
+  if (el.series_id == null) throw new Error('Элемент уже относится к книге');
+  const book = dbh.prepare('SELECT id, series_id FROM book WHERE id = ?').get(Number(bookId));
+  if (!book) throw new Error('Книга не найдена');
+  if (book.series_id !== el.series_id) throw new Error('Книга не входит в цикл этого элемента');
+  const dup = dbh
+    .prepare('SELECT id, title FROM world_element WHERE book_id = ?')
+    .all(book.id)
+    .find((r) => normKey(r.title) === normKey(el.title));
+  if (dup) throw new Error(`В книге уже есть элемент «${el.title}»`);
+
+  const nextOrder = dbh
+    .prepare('SELECT COALESCE(MAX(sort_order), -1) + 1 AS n FROM world_element WHERE book_id = ?')
+    .get(book.id).n;
+  const tx = dbh.transaction(() => {
+    let targetCatId = null;
+    if (el.category_id != null) {
+      const cat = dbh.prepare('SELECT name FROM world_category WHERE id = ?').get(el.category_id);
+      if (cat) targetCatId = ensureCategoryInScope('book_id', book.id, cat.name);
+    }
+    const newId = Number(
+      dbh
+        .prepare(
+          `INSERT INTO world_element (book_id, category_id, title, body, enabled, image_asset_id, is_draft, sort_order)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          book.id,
+          targetCatId,
+          el.title,
+          el.body,
+          el.enabled,
+          copyImageAsset(el.image_asset_id, book.id),
+          el.is_draft,
+          nextOrder
+        ).lastInsertRowid
+    );
+    return newId;
+  });
+  const newId = tx();
+  touchBook(book.id);
+  return getElement(newId);
+}
+
 // --- IPC ----------------------------------------------------------------------
 
 function registerIpc(ipcMain) {
@@ -568,6 +725,11 @@ function registerIpc(ipcMain) {
   ipcMain.handle('category:create-series', (_e, seriesId, name) => createSeriesCategory(seriesId, name));
   ipcMain.handle('element:create-series', (_e, seriesId, categoryId) => createSeriesElement(seriesId, categoryId));
   ipcMain.handle('element:reorder-series', (_e, seriesId, orderedIds) => reorderSeriesElements(seriesId, orderedIds));
+  // '[v10] Копирование карточек (решение №30)'
+  ipcMain.handle('element:copy-to-series', (_e, elementId) => copyElementToSeries(elementId));
+  ipcMain.handle('element:copy-series-to-book', (_e, elementId, bookId) =>
+    copySeriesElementToBook(elementId, bookId)
+  );
 }
 
 module.exports = {
@@ -594,5 +756,7 @@ module.exports = {
   reorderSeriesElements,
   deleteElement,
   pickElementImage,
-  removeElementImage
+  removeElementImage,
+  copyElementToSeries,
+  copySeriesElementToBook
 };

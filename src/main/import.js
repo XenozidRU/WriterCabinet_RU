@@ -1296,6 +1296,21 @@ function applyDraft(bookId, selection = {}) {
     plotlines: selection.plotlines !== false
   };
   const mode = selection.updateMode === 'replace' ? 'replace' : 'fill';
+  // '[v10] Копирование карточек (решение №30)': позаказный выбор черновика.
+  // items = { characters: [...], elements: [...], plotlines: [...] } по порядку
+  // черновика (elements — плоский список по категориям). Для позиции:
+  // write — записать в книгу; toSeries — в сквозные данные цикла (копия);
+  // seriesMode ('fill' | 'replace' | 'skip') — решение по СОВПАВШЕЙ карточке
+  // цикла. Без items — старый групповой выбор (всё в книгу, в цикл ничего).
+  const items =
+    selection.items && typeof selection.items === 'object' ? selection.items : null;
+  const seriesRow = dbh.prepare('SELECT series_id FROM book WHERE id = ?').get(bid);
+  const seriesId = seriesRow && seriesRow.series_id != null ? seriesRow.series_id : null;
+  const itemOf = (arr, i) => (items && Array.isArray(arr) ? arr[i] : null) || {};
+  const writeOn = (o, groupOn) => (items ? o.write !== false : groupOn);
+  const toSeriesOn = (o) => seriesId != null && !!o.toSeries;
+  const seriesModeOf = (o) =>
+    o.seriesMode === 'replace' ? 'replace' : o.seriesMode === 'skip' ? 'skip' : 'fill';
   const result = {
     concept: 0,
     categories: 0,
@@ -1303,6 +1318,14 @@ function applyDraft(bookId, selection = {}) {
     characters: 0,
     plotlines: 0,
     updated: { concept: 0, elements: 0, characters: 0, plotlines: 0 },
+    // '[v10]' Сквозные данные цикла: созданные/обновлённые серийные сущности.
+    series: {
+      categories: 0,
+      characters: 0,
+      elements: 0,
+      plotlines: 0,
+      updated: { characters: 0, elements: 0, plotlines: 0 }
+    },
     skipped: []
   };
 
@@ -1327,7 +1350,94 @@ function applyDraft(bookId, selection = {}) {
     if (Object.keys(filled).length) world.saveConcept(bid, filled);
   }
 
-  if (sel.world) {
+  // '[v10] Решение №30': позаказный проход по элементам мира (в книгу и/или в цикл).
+  if (items && Array.isArray(items.elements)) {
+    const existingCats = new Map(world.listCategories(bid).map((c) => [normName(c.name), c]));
+    const elMap = new Map();
+    for (const e of world.listElements(bid)) {
+      const k = normName(e.title);
+      if (k && !elMap.has(k)) elMap.set(k, e);
+    }
+    const seriesCats = new Map();
+    const seriesElMap = new Map();
+    if (seriesId != null) {
+      for (const c of world.listSeriesCategories(seriesId)) seriesCats.set(normName(c.name), c);
+      for (const e of world.listSeriesElements(seriesId)) {
+        const k = normName(e.title);
+        if (k && !seriesElMap.has(k)) seriesElMap.set(k, e);
+      }
+    }
+    let elIndex = -1;
+    for (const cat of Array.isArray(draft.categories) ? draft.categories : []) {
+      const catName = String((cat && cat.name) || '').trim();
+      const els = Array.isArray(cat.elements) ? cat.elements : [];
+      const startIdx = elIndex + 1;
+      // Категория книги нужна, если хотя бы один её элемент пишется в книгу.
+      const needBookCat =
+        catName && els.some((_, j) => writeOn(itemOf(items.elements, startIdx + j), false));
+      let catRow = catName ? existingCats.get(normName(catName)) : null;
+      if (needBookCat && !catRow) {
+        catRow = world.createCategory(bid, catName);
+        existingCats.set(normName(catName), catRow);
+        result.categories++;
+      }
+      for (const el of els) {
+        elIndex++;
+        const title = String((el && el.title) || '').trim();
+        const body = String((el && el.body) || '').trim();
+        if (!title && !body) continue;
+        const key = normName(title);
+        const o = itemOf(items.elements, elIndex);
+        if (writeOn(o, false)) {
+          const found = key ? elMap.get(key) : null;
+          if (found) {
+            const m = mergeTextField(found.body, body, mode, MERGE_LIMITS.elementBody);
+            if (m.overflow) {
+              result.skipped.push(`элемент мира «${clip(title, 40)}» — описание не обновлено (превышен лимит ${MERGE_LIMITS.elementBody} знаков)`);
+            } else if (m.changed) {
+              world.updateElement(found.id, { body: m.value });
+              found.body = m.value;
+              result.updated.elements++;
+            }
+          } else {
+            const created = world.createElement(bid, catRow ? catRow.id : null);
+            world.updateElement(created.id, { title: title || 'Элемент', body });
+            if (key) elMap.set(key, { ...created, title: title || 'Элемент' });
+            result.elements++;
+          }
+        }
+        if (toSeriesOn(o)) {
+          let sCatRow = catName ? seriesCats.get(normName(catName)) : null;
+          if (catName && !sCatRow) {
+            sCatRow = world.createSeriesCategory(seriesId, catName);
+            seriesCats.set(normName(catName), sCatRow);
+            result.series.categories++;
+          }
+          const sFound = key ? seriesElMap.get(key) : null;
+          if (sFound) {
+            const smode = seriesModeOf(o);
+            if (smode !== 'skip') {
+              const m = mergeTextField(sFound.body, body, smode, MERGE_LIMITS.elementBody);
+              if (m.overflow) {
+                result.skipped.push(`элемент мира «${clip(title, 40)}» (цикл) — описание не обновлено (превышен лимит ${MERGE_LIMITS.elementBody} знаков)`);
+              } else if (m.changed) {
+                world.updateElement(sFound.id, { body: m.value });
+                sFound.body = m.value;
+                result.series.updated.elements++;
+              }
+            }
+          } else {
+            const created = world.createSeriesElement(seriesId, sCatRow ? sCatRow.id : null);
+            world.updateElement(created.id, { title: title || 'Элемент', body });
+            if (key) seriesElMap.set(key, { ...created, title: title || 'Элемент' });
+            result.series.elements++;
+          }
+        }
+      }
+    }
+  }
+
+  if (!items && sel.world) {
     const existingCats = new Map(world.listCategories(bid).map((c) => [normName(c.name), c]));
     // Элементы сопоставляются по всей книге по заголовку (21.12.2026): найденный
     // обновляется на месте (в своей категории), дубли в другой категории не плодим.
@@ -1370,7 +1480,80 @@ function applyDraft(bookId, selection = {}) {
     }
   }
 
-  if (sel.characters) {
+  // '[v10] Решение №30': позаказный проход по персонажам (в книгу и/или в цикл).
+  if (items && Array.isArray(items.characters)) {
+    const chMap = new Map(charactersRepo.listCharacters(bid).map((c) => [normName(c.name), c]));
+    const seriesChMap = new Map();
+    if (seriesId != null) {
+      for (const c of charactersRepo.listSeriesCharacters(seriesId)) {
+        const k = normName(c.name);
+        if (k) seriesChMap.set(k, c);
+      }
+    }
+    (Array.isArray(draft.characters) ? draft.characters : []).forEach((ch, i) => {
+      const name = String((ch && ch.name) || '').trim();
+      if (!name) return;
+      const key = normName(name);
+      const draftRole = String((ch && ch.role) || '').trim();
+      const draftBio = String((ch && ch.bio) || '').trim();
+      const o = itemOf(items.characters, i);
+      if (writeOn(o, false)) {
+        const found = chMap.get(key);
+        if (found) {
+          const mr = mergeShortField(found.role, draftRole, mode, MERGE_LIMITS.charRole);
+          const mb = mergeTextField(found.bio, draftBio, mode, MERGE_LIMITS.charBio);
+          if (mr.overflow) {
+            result.skipped.push(`персонаж «${clip(name, 40)}» — роль не обновлена (превышен лимит ${MERGE_LIMITS.charRole} знаков)`);
+          }
+          if (mb.overflow) {
+            result.skipped.push(`персонаж «${clip(name, 40)}» — биография не обновлена (превышен лимит ${MERGE_LIMITS.charBio} знаков)`);
+          }
+          if (mr.changed || mb.changed) {
+            const data = {};
+            if (mr.changed) data.role = mr.value;
+            if (mb.changed) data.bio = mb.value;
+            charactersRepo.updateCharacter(found.id, data);
+            result.updated.characters++;
+          }
+        } else {
+          const created = charactersRepo.createCharacter(bid, name);
+          charactersRepo.updateCharacter(created.id, { role: draftRole, bio: draftBio });
+          chMap.set(key, { ...created, role: draftRole, bio: draftBio });
+          result.characters++;
+        }
+      }
+      if (toSeriesOn(o)) {
+        const sFound = seriesChMap.get(key);
+        if (sFound) {
+          const smode = seriesModeOf(o);
+          if (smode !== 'skip') {
+            const mr = mergeShortField(sFound.role, draftRole, smode, MERGE_LIMITS.charRole);
+            const mb = mergeTextField(sFound.bio, draftBio, smode, MERGE_LIMITS.charBio);
+            if (mr.overflow) {
+              result.skipped.push(`персонаж «${clip(name, 40)}» (цикл) — роль не обновлена (превышен лимит ${MERGE_LIMITS.charRole} знаков)`);
+            }
+            if (mb.overflow) {
+              result.skipped.push(`персонаж «${clip(name, 40)}» (цикл) — биография не обновлена (превышен лимит ${MERGE_LIMITS.charBio} знаков)`);
+            }
+            if (mr.changed || mb.changed) {
+              const data = {};
+              if (mr.changed) data.role = mr.value;
+              if (mb.changed) data.bio = mb.value;
+              charactersRepo.updateCharacter(sFound.id, data);
+              result.series.updated.characters++;
+            }
+          }
+        } else {
+          const created = charactersRepo.createSeriesCharacter(seriesId, name);
+          charactersRepo.updateCharacter(created.id, { role: draftRole, bio: draftBio });
+          seriesChMap.set(key, { ...created, role: draftRole, bio: draftBio });
+          result.series.characters++;
+        }
+      }
+    });
+  }
+
+  if (!items && sel.characters) {
     const chMap = new Map(charactersRepo.listCharacters(bid).map((c) => [normName(c.name), c]));
     // '[v9] Серийная база знаний': персонаж черновика, совпавший с СЕРИЙНЫМ
     // персонажем, дополняет его (книжный дубль не создаётся). Книжные
@@ -1416,7 +1599,70 @@ function applyDraft(bookId, selection = {}) {
     }
   }
 
-  if (sel.plotlines) {
+  // '[v10] Решение №30': позаказный проход по событиям (в книгу и/или в цикл).
+  if (items && Array.isArray(items.plotlines)) {
+    const plMap = new Map(
+      dbh
+        .prepare('SELECT id, name, description FROM plotline WHERE book_id = ?')
+        .all(bid)
+        .map((p) => [normName(p.name), p])
+    );
+    const seriesPlMap = new Map();
+    if (seriesId != null) {
+      for (const p of dbh
+        .prepare('SELECT id, name, description FROM plotline WHERE series_id = ?')
+        .all(seriesId)) {
+        const k = normName(p.name);
+        if (k) seriesPlMap.set(k, p);
+      }
+    }
+    (Array.isArray(draft.plotlines) ? draft.plotlines : []).forEach((pl, i) => {
+      const name = String((pl && pl.name) || '').trim();
+      if (!name) return;
+      const key = normName(name);
+      const desc = String((pl && pl.description) || '').trim();
+      const o = itemOf(items.plotlines, i);
+      if (writeOn(o, false)) {
+        const found = plMap.get(key);
+        if (found) {
+          const m = mergeTextField(found.description, desc, mode, MERGE_LIMITS.plotlineDesc);
+          if (m.overflow) {
+            result.skipped.push(`событие «${clip(name, 40)}» — описание не обновлено (превышен лимит ${MERGE_LIMITS.plotlineDesc} знаков)`);
+          } else if (m.changed) {
+            structure.updatePlotline(found.id, found.name, m.value);
+            found.description = m.value;
+            result.updated.plotlines++;
+          }
+        } else {
+          const created = structure.createPlotline(bid, name, desc);
+          plMap.set(key, created);
+          result.plotlines++;
+        }
+      }
+      if (toSeriesOn(o)) {
+        const sFound = seriesPlMap.get(key);
+        if (sFound) {
+          const smode = seriesModeOf(o);
+          if (smode !== 'skip') {
+            const m = mergeTextField(sFound.description, desc, smode, MERGE_LIMITS.plotlineDesc);
+            if (m.overflow) {
+              result.skipped.push(`событие «${clip(name, 40)}» (цикл) — описание не обновлено (превышен лимит ${MERGE_LIMITS.plotlineDesc} знаков)`);
+            } else if (m.changed) {
+              structure.updatePlotline(sFound.id, sFound.name, m.value);
+              sFound.description = m.value;
+              result.series.updated.plotlines++;
+            }
+          }
+        } else {
+          const created = structure.createSeriesPlotline(seriesId, name, desc);
+          if (created) seriesPlMap.set(key, created);
+          result.series.plotlines++;
+        }
+      }
+    });
+  }
+
+  if (!items && sel.plotlines) {
     const plMap = new Map(
       dbh
         .prepare('SELECT id, name, description FROM plotline WHERE book_id = ?')
@@ -1432,7 +1678,7 @@ function applyDraft(bookId, selection = {}) {
       if (found) {
         const m = mergeTextField(found.description, desc, mode, MERGE_LIMITS.plotlineDesc);
         if (m.overflow) {
-          result.skipped.push(`сюжетная линия «${clip(name, 40)}» — описание не обновлено (превышен лимит ${MERGE_LIMITS.plotlineDesc} знаков)`);
+          result.skipped.push(`событие «${clip(name, 40)}» — описание не обновлено (превышен лимит ${MERGE_LIMITS.plotlineDesc} знаков)`);
         } else if (m.changed) {
           structure.updatePlotline(found.id, found.name, m.value);
           found.description = m.value;
@@ -1449,6 +1695,68 @@ function applyDraft(bookId, selection = {}) {
   draft.appliedAt = new Date().toISOString();
   metaSet(draftKey(bid), JSON.stringify(draft));
   return result;
+}
+
+/**
+ * '[v10] Копирование карточек (решение №30)': сопоставление позиций черновика
+ * с существующими карточками книги и цикла — для предпросмотра (чекбоксы
+ * «в книгу» / «в цикл» и решение «заменить/дополнить/пропустить» по каждой
+ * позиции). Плоский порядок elements — тот же, что в applyDraft (по
+ * категориям черновика).
+ */
+function draftMatches(bookId) {
+  requireReady();
+  const bid = requireBook(Number(bookId));
+  const draft = getDraft(bid);
+  if (!draft) return null;
+  const seriesRow = dbh.prepare('SELECT series_id FROM book WHERE id = ?').get(bid);
+  const seriesId = seriesRow && seriesRow.series_id != null ? seriesRow.series_id : null;
+  const bookCharKeys = new Set(charactersRepo.listCharacters(bid).map((c) => normName(c.name)));
+  const bookElKeys = new Set(world.listElements(bid).map((e) => normName(e.title)));
+  const bookPlKeys = new Set(
+    dbh.prepare('SELECT name FROM plotline WHERE book_id = ?').all(bid).map((p) => normName(p.name))
+  );
+  const seriesCharKeys = new Set();
+  const seriesElKeys = new Set();
+  const seriesPlKeys = new Set();
+  if (seriesId != null) {
+    for (const c of charactersRepo.listSeriesCharacters(seriesId)) seriesCharKeys.add(normName(c.name));
+    for (const e of world.listSeriesElements(seriesId)) seriesElKeys.add(normName(e.title));
+    for (const p of dbh.prepare('SELECT name FROM plotline WHERE series_id = ?').all(seriesId)) {
+      seriesPlKeys.add(normName(p.name));
+    }
+  }
+  const elements = [];
+  for (const cat of Array.isArray(draft.categories) ? draft.categories : []) {
+    for (const el of Array.isArray(cat && cat.elements) ? cat.elements : []) {
+      const k = normName(el && el.title);
+      elements.push({
+        title: String((el && el.title) || '').trim(),
+        inBook: !!k && bookElKeys.has(k),
+        inSeries: !!k && seriesId != null && seriesElKeys.has(k)
+      });
+    }
+  }
+  return {
+    seriesId,
+    characters: (Array.isArray(draft.characters) ? draft.characters : []).map((ch) => {
+      const k = normName(ch && ch.name);
+      return {
+        name: String((ch && ch.name) || '').trim(),
+        inBook: !!k && bookCharKeys.has(k),
+        inSeries: !!k && seriesId != null && seriesCharKeys.has(k)
+      };
+    }),
+    elements,
+    plotlines: (Array.isArray(draft.plotlines) ? draft.plotlines : []).map((pl) => {
+      const k = normName(pl && pl.name);
+      return {
+        name: String((pl && pl.name) || '').trim(),
+        inBook: !!k && bookPlKeys.has(k),
+        inSeries: !!k && seriesId != null && seriesPlKeys.has(k)
+      };
+    })
+  };
 }
 
 // --- Шаг 3: разбиение на главы ----------------------------------------------------------
@@ -1794,7 +2102,7 @@ async function runStep4(bookId, chapterIds) {
       .all(bid);
     const linesText = plotlines.length
       ? plotlines.map((p) => `- ${p.name}`).join('\n')
-      : '(сюжетных линий нет — оставляйте plotline пустой)';
+      : '(событий нет — оставляйте plotline пустой)';
     const chapters = dbh
       .prepare('SELECT id, title FROM chapter WHERE book_id = ? ORDER BY sort_order, id')
       .all(bid);
@@ -1975,6 +2283,8 @@ function registerIpc(ipcMain) {
   ipcMain.handle('import:analyze', (_e, bookId, opts) => startAnalysis(bookId, opts));
   ipcMain.handle('import:cancel', (_e, bookId) => cancelRun(bookId));
   ipcMain.handle('import:get-draft', (_e, bookId) => getDraft(bookId));
+  // '[v10] Копирование карточек (решение №30)': сопоставление черновика с книгой/циклом.
+  ipcMain.handle('import:draft-matches', (_e, bookId) => draftMatches(bookId));
   ipcMain.handle('import:apply-draft', (_e, bookId, selection) => applyDraft(bookId, selection));
   ipcMain.handle('import:split-chapters', (_e, bookId) => splitForPreview(bookId));
   ipcMain.handle('import:apply-chapters', (_e, bookId, chapters, replace) =>
@@ -1997,6 +2307,7 @@ module.exports = {
   cancelRun,
   // Черновик
   getDraft,
+  draftMatches,
   applyDraft,
   // Шаг 3
   splitChapters,

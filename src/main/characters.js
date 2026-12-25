@@ -107,6 +107,16 @@ function touchBook(bookId) {
   dbh.prepare('UPDATE book SET title = title WHERE id = ?').run(bookId);
 }
 
+// '[v10] Копирование карточек (решение №30)': нормализация имени для проверки
+// дублей в области и затенения (реестр, Ё→Е, пробелы — как import.normName).
+function normKey(value) {
+  return String(value ?? '')
+    .replace(/ё/g, 'е')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
 function unlinkAsset(relPath) {
   if (!relPath) return;
   try {
@@ -178,11 +188,13 @@ function listSeriesCharacters(seriesId) {
  * '[v9]' Персонажи, доступные книге: её собственные + персонажи её серии
  * (книжные первыми). Для чипов участников сцены, автодополнения #персонаж
  * и списков выбора. book_id/series_id позволяют отличить область.
+ * '[v10] Решение №30': книжная карточка затеняет серийную с тем же
+ * нормализованным именем — персонаж показывается один раз (книжная версия).
  */
 function listCharactersForBook(bookId) {
   requireReady();
   const bid = requireBook(bookId);
-  return dbh
+  const rows = dbh
     .prepare(
       `${CHARACTER_SELECT}
         WHERE c.book_id = ?
@@ -190,7 +202,11 @@ function listCharactersForBook(bookId) {
                AND (SELECT series_id FROM book WHERE id = ?) IS NOT NULL)
         ORDER BY (c.book_id IS NOT NULL) DESC, c.sort_order ASC, c.id ASC`
     )
-    .all(bid, bid, bid)
+    .all(bid, bid, bid);
+  const bookNames = new Set();
+  for (const r of rows) if (r.book_id != null) bookNames.add(normKey(r.name));
+  return rows
+    .filter((r) => r.book_id != null || !bookNames.has(normKey(r.name)))
     .map(characterView);
 }
 
@@ -330,6 +346,118 @@ function removePortrait(characterId) {
   tx();
   touchBook(chr.book_id);
   return getCharacter(chr.id);
+}
+
+// --- Копирование карточек между областями (решение №30, 26.12.2026) ----------
+// Копия — НЕЗАВИСИМАЯ карточка в целевой области: имя/роль/био, все атрибуты
+// и портрет (файл дублируется). Связи НЕ копируются (создаются вручную в
+// своей области). Копирование — только между книгой и ЕЁ серией; карточка с
+// тем же нормализованным именем в целевой области — ошибка (дубли в одной
+// области не плодим — используйте обновление). Исходник остаётся на месте.
+
+/**
+ * Копия ассета изображения (запись + файл) для копии карточки.
+ * @param {number|null} imageId старый image_asset.id
+ * @param {number|null} bookId книга-владелец нового ассета (NULL для серии)
+ * @returns {number|null} новый image_asset.id или NULL, если файла нет
+ */
+function copyImageAsset(imageId, bookId) {
+  if (!imageId) return null;
+  const row = dbh.prepare('SELECT kind, path FROM image_asset WHERE id = ?').get(imageId);
+  if (!row) return null;
+  const abs = path.resolve(assetsDir, row.path);
+  if (!abs.startsWith(path.resolve(assetsDir)) || !fs.existsSync(abs)) return null;
+  const ext = path.extname(abs) || '.bin';
+  const dir = path.posix.dirname(String(row.path).replace(/\\/g, '/'));
+  const rel = path.posix.join(
+    dir === '.' ? '' : dir,
+    `${row.kind}-copy-${crypto.randomBytes(6).toString('hex')}${ext}`
+  );
+  const dest = path.join(assetsDir, rel);
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  fs.copyFileSync(abs, dest);
+  const info = dbh
+    .prepare('INSERT INTO image_asset (book_id, kind, path) VALUES (?, ?, ?)')
+    .run(bookId ?? null, row.kind, rel);
+  return Number(info.lastInsertRowid);
+}
+
+/** Копия атрибутов персонажа на нового персонажа. */
+function copyAttributes(fromCharacterId, toCharacterId) {
+  for (const a of dbh
+    .prepare('SELECT * FROM attribute WHERE character_id = ? ORDER BY sort_order, id')
+    .all(fromCharacterId)) {
+    dbh
+      .prepare(
+        'INSERT INTO attribute (character_id, title, body, enabled, is_draft, sort_order) VALUES (?, ?, ?, ?, ?, ?)'
+      )
+      .run(toCharacterId, a.title, a.body, a.enabled, a.is_draft, a.sort_order);
+  }
+}
+
+/** Книжный персонаж → копия в серию (сквозной персонаж цикла). */
+function copyCharacterToSeries(characterId) {
+  requireReady();
+  const chr = dbh.prepare('SELECT * FROM character WHERE id = ?').get(Number(characterId));
+  if (!chr) throw new Error('Персонаж не найден');
+  if (chr.series_id != null) throw new Error('Персонаж уже относится к циклу');
+  const book = dbh.prepare('SELECT id, series_id FROM book WHERE id = ?').get(chr.book_id);
+  if (!book || book.series_id == null) throw new Error('Книга не входит в цикл');
+  const dup = dbh
+    .prepare('SELECT id, name FROM character WHERE series_id = ?')
+    .all(book.series_id)
+    .find((r) => normKey(r.name) === normKey(chr.name));
+  if (dup) throw new Error(`В цикле уже есть персонаж «${chr.name}»`);
+
+  const nextOrder = dbh
+    .prepare('SELECT COALESCE(MAX(sort_order), -1) + 1 AS n FROM character WHERE series_id = ?')
+    .get(book.series_id).n;
+  const tx = dbh.transaction(() => {
+    const newId = Number(
+      dbh
+        .prepare('INSERT INTO character (series_id, name, role, bio, sort_order) VALUES (?, ?, ?, ?, ?)')
+        .run(book.series_id, chr.name, chr.role, chr.bio, nextOrder).lastInsertRowid
+    );
+    copyAttributes(chr.id, newId);
+    const portraitId = copyImageAsset(chr.portrait_image_id, null);
+    if (portraitId) dbh.prepare('UPDATE character SET portrait_image_id = ? WHERE id = ?').run(portraitId, newId);
+    return newId;
+  });
+  return getCharacter(tx());
+}
+
+/** Серийный персонаж → копия в книгу цикла. */
+function copySeriesCharacterToBook(characterId, bookId) {
+  requireReady();
+  const chr = dbh.prepare('SELECT * FROM character WHERE id = ?').get(Number(characterId));
+  if (!chr) throw new Error('Персонаж не найден');
+  if (chr.series_id == null) throw new Error('Персонаж уже относится к книге');
+  const book = dbh.prepare('SELECT id, series_id FROM book WHERE id = ?').get(Number(bookId));
+  if (!book) throw new Error('Книга не найдена');
+  if (book.series_id !== chr.series_id) throw new Error('Книга не входит в цикл этого персонажа');
+  const dup = dbh
+    .prepare('SELECT id, name FROM character WHERE book_id = ?')
+    .all(book.id)
+    .find((r) => normKey(r.name) === normKey(chr.name));
+  if (dup) throw new Error(`В книге уже есть персонаж «${chr.name}»`);
+
+  const nextOrder = dbh
+    .prepare('SELECT COALESCE(MAX(sort_order), -1) + 1 AS n FROM character WHERE book_id = ?')
+    .get(book.id).n;
+  const tx = dbh.transaction(() => {
+    const newId = Number(
+      dbh
+        .prepare('INSERT INTO character (book_id, name, role, bio, sort_order) VALUES (?, ?, ?, ?, ?)')
+        .run(book.id, chr.name, chr.role, chr.bio, nextOrder).lastInsertRowid
+    );
+    copyAttributes(chr.id, newId);
+    const portraitId = copyImageAsset(chr.portrait_image_id, book.id);
+    if (portraitId) dbh.prepare('UPDATE character SET portrait_image_id = ? WHERE id = ?').run(portraitId, newId);
+    return newId;
+  });
+  const newId = tx();
+  touchBook(book.id);
+  return getCharacter(newId);
 }
 
 // --- Атрибуты персонажа (ТЗ 5.1.4) ----------------------------------------------
@@ -541,6 +669,11 @@ function registerIpc(ipcMain) {
   ipcMain.handle('char:list-series', (_e, seriesId) => listSeriesCharacters(seriesId));
   ipcMain.handle('char:create-series', (_e, seriesId, name) => createSeriesCharacter(seriesId, name));
   ipcMain.handle('char:list-for-book', (_e, bookId) => listCharactersForBook(bookId));
+  // '[v10] Копирование карточек (решение №30)'
+  ipcMain.handle('char:copy-to-series', (_e, characterId) => copyCharacterToSeries(characterId));
+  ipcMain.handle('char:copy-series-to-book', (_e, characterId, bookId) =>
+    copySeriesCharacterToBook(characterId, bookId)
+  );
 
   // Атрибуты
   ipcMain.handle('attr:list', (_e, characterId) => listAttributes(characterId));
@@ -570,6 +703,8 @@ module.exports = {
   deleteCharacter,
   pickPortrait,
   removePortrait,
+  copyCharacterToSeries,
+  copySeriesCharacterToBook,
   listAttributes,
   getAttribute,
   createAttribute,

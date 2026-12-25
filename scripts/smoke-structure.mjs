@@ -42,7 +42,7 @@ try {
   const book = library.createBook({ title: 'Мой роман', seriesId: null });
 
   const pl1 = structure.createPlotline(book.id);
-  check('сюжетная линия создана с именем по умолчанию', pl1.name === 'Линия 1', pl1.name);
+  check('событие создано с именем по умолчанию', pl1.name === 'Событие 1', pl1.name);
 
   const act1 = structure.createAct(pl1.id);
   check('акт создан с именем по умолчанию', act1.name === 'Акт 1', act1.name);

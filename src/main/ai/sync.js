@@ -146,19 +146,33 @@ function buildSnapshot(bookId) {
   // дополнять их, а не создавать дубли в книге. Компактно: только названия.
   const snapSeriesId = dbh.prepare('SELECT series_id FROM book WHERE id = ?').get(bookId)?.series_id ?? null;
   if (snapSeriesId != null) {
+    // '[v10] Решение №30': книжная карточка затеняет серийную с тем же именем —
+    // в снимке серии перечисляются только сущности без книжной тёзки.
+    const shadowChars = new Set(
+      dbh.prepare('SELECT name FROM character WHERE book_id = ?').all(bookId).map((r) => normTitle(r.name))
+    );
+    const shadowEls = new Set(
+      dbh.prepare('SELECT title FROM world_element WHERE book_id = ?').all(bookId).map((r) => normTitle(r.title))
+    );
+    const shadowLines = new Set(
+      dbh.prepare('SELECT name FROM plotline WHERE book_id = ?').all(bookId).map((r) => normTitle(r.name))
+    );
     const sChars = dbh
       .prepare('SELECT name, role FROM character WHERE series_id = ? ORDER BY sort_order, id')
-      .all(snapSeriesId);
+      .all(snapSeriesId)
+      .filter((c) => !shadowChars.has(normTitle(c.name)));
     const sEls = dbh
       .prepare('SELECT title FROM world_element WHERE series_id = ? AND enabled = 1 ORDER BY sort_order, id LIMIT 15')
-      .all(snapSeriesId);
+      .all(snapSeriesId)
+      .filter((e) => !shadowEls.has(normTitle(e.title)));
     const sLines = dbh
       .prepare('SELECT name FROM plotline WHERE series_id = ? ORDER BY sort_order, id')
-      .all(snapSeriesId);
+      .all(snapSeriesId)
+      .filter((p) => !shadowLines.has(normTitle(p.name)));
     const parts = [];
     if (sChars.length) parts.push(`Персонажи серии: ${sChars.map((c) => c.name + (c.role ? ` (${c.role})` : '')).join(', ')}`);
     if (sEls.length) parts.push(`Мир серии: ${sEls.map((e) => e.title || 'Без названия').join(', ')}`);
-    if (sLines.length) parts.push(`Сквозные линии серии: ${sLines.map((p) => p.name || 'Без названия').join(', ')}`);
+    if (sLines.length) parts.push(`Сквозные события цикла: ${sLines.map((p) => p.name || 'Без названия').join(', ')}`);
     if (parts.length) {
       parts.push('Эти сущности уже есть в базе серии — не предлагай их повторно; если нужно дополнить — используй точное имя из списка.');
       sections.push({ name: 'Серийная база знаний (общая для всех книг цикла)', text: parts.join('\n') });
@@ -221,7 +235,7 @@ function buildSnapshot(bookId) {
     .all(bookId);
   if (pls.length) {
     sections.push({
-      name: 'Сюжетные линии',
+      name: 'События',
       text: pls
         .map((p) => `- ${p.name || 'Без названия'}${p.description ? `: ${clip(p.description, 300)}` : ''}`)
         .join('\n')
@@ -661,16 +675,16 @@ function normalizeProposals(raw, bookId) {
   for (const item of arr(raw.plotlines)) {
     const o = asObj(item);
     if (!o) {
-      warnings.push('Сюжетная линия: некорректный элемент — пропущена.');
+      warnings.push('Событие: некорректный элемент — пропущено.');
       continue;
     }
     const name = normStr(o.name, 200);
     if (!name) {
-      warnings.push('Сюжетная линия: пустое название — пропущена.');
+      warnings.push('Событие: пустое название — пропущено.');
       continue;
     }
     if (look.plotByName.has(name.toLowerCase())) {
-      warnings.push(`Сюжетная линия «${name}» уже есть — пропущена.`);
+      warnings.push(`Событие «${name}» уже есть — пропущено.`);
       continue;
     }
     proposals.push({

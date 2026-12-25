@@ -10,7 +10,7 @@ const GROUP_ORDER: { id: SyncProposal['group']; label: string }[] = [
   { id: 'characters', label: 'Персонажи' },
   { id: 'attributes', label: 'Атрибуты персонажей' },
   { id: 'relations', label: 'Связи персонажей' },
-  { id: 'plotlines', label: 'Сюжетные линии' },
+  { id: 'plotlines', label: 'События' },
   { id: 'keyPoints', label: 'Ключевые точки' }
 ];
 
@@ -28,7 +28,7 @@ function describe(p: SyncProposal): string {
     case 'relations':
       return `Связь: «${p.fromName}» → «${p.toName}»${p.label ? ` (${p.label})` : p.type ? ` (${p.type})` : ''}`;
     case 'plotlines':
-      return `Линия: «${p.name}»${p.description ? ` — ${p.description}` : ''}`;
+      return `Событие: «${p.name}»${p.description ? ` — ${p.description}` : ''}`;
     case 'keyPoints':
       return `Веха: «${p.title}» — глава «${p.chapter}»${p.description ? `: ${p.description}` : ''}`;
     default:

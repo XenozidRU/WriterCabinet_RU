@@ -47,7 +47,7 @@ export default function ScenePreviewDialog({
     <Dialog title="Предпросмотр: разбивка на сцены" onClose={onClose} wide>
       <p className="panel-hint">
         Предложено сцен: {totalScenes} в главах: {edited.length}. Проверьте названия, синопсисы и
-        назначение сюжетных линий — после подтверждения сцены заменят текущее содержимое глав
+        назначение событий — после подтверждения сцены заменят текущее содержимое глав
         (бэкап сохраняется).
       </p>
 
@@ -75,10 +75,10 @@ export default function ScenePreviewDialog({
                 <input
                   className="input import__scene-plotline"
                   value={s.plotline}
-                  placeholder="Сюжетная линия"
+                  placeholder="Событие"
                   onChange={(e) => patchScene(pi, si, { plotline: e.target.value })}
                   disabled={applying}
-                  aria-label={`Сюжетная линия сцены ${si + 1}`}
+                  aria-label={`Событие сцены ${si + 1}`}
                 />
                 <button
                   type="button"

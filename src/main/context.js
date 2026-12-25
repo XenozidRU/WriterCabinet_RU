@@ -27,6 +27,16 @@ function clip(text, max) {
   return `${s.slice(0, max)}…`;
 }
 
+// '[v10] Копирование карточек (решение №30)': нормализация имени для затенения
+// серийной карточки книжной (реестр, Ё→Е, пробелы — как import.normName).
+function normKey(value) {
+  return String(value ?? '')
+    .replace(/ё/g, 'е')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
 const CONCEPT_FIELDS = [
   ['genre', 'Жанр'],
   ['audience', 'Целевая аудитория'],
@@ -101,9 +111,21 @@ function buildBookContext(bookId, opts = {}) {
         sections.push({ name: `Серия «${series.name}» — другие книги`, text: lines.join('\n') });
       }
 
+      // '[v10] Решение №30': книжная карточка затеняет серийную с тем же
+      // нормализованным именем — в контексте сущность показывается один раз.
+      const shadowChars = new Set(
+        dbh.prepare('SELECT name FROM character WHERE book_id = ?').all(bid).map((r) => normKey(r.name))
+      );
+      const shadowEls = new Set(
+        dbh.prepare('SELECT title FROM world_element WHERE book_id = ?').all(bid).map((r) => normKey(r.title))
+      );
+      const shadowLines = new Set(
+        dbh.prepare('SELECT name FROM plotline WHERE book_id = ?').all(bid).map((r) => normKey(r.name))
+      );
       const sChars = dbh
         .prepare('SELECT id, name, role, bio FROM character WHERE series_id = ? ORDER BY sort_order, id')
-        .all(book.series_id);
+        .all(book.series_id)
+        .filter((c) => !shadowChars.has(normKey(c.name)));
       const sEls = dbh
         .prepare(
           `SELECT we.title, we.body, wc.name AS category
@@ -113,10 +135,12 @@ function buildBookContext(bookId, opts = {}) {
             ORDER BY we.sort_order, we.id
             LIMIT 20`
         )
-        .all(book.series_id);
+        .all(book.series_id)
+        .filter((e) => !shadowEls.has(normKey(e.title)));
       const sLines = dbh
         .prepare('SELECT name, description FROM plotline WHERE series_id = ? ORDER BY sort_order, id')
-        .all(book.series_id);
+        .all(book.series_id)
+        .filter((l) => !shadowLines.has(normKey(l.name)));
       const sRels = dbh
         .prepare(
           `SELECT ca.name AS a, cb.name AS b, r.label, r.type
@@ -147,7 +171,7 @@ function buildBookContext(bookId, opts = {}) {
         }
       }
       if (sLines.length) {
-        parts.push('Сквозные сюжетные линии серии:');
+        parts.push('Сквозные события цикла:');
         for (const l of sLines) {
           parts.push(`- ${l.name || 'Без названия'}${l.description ? `: ${clip(l.description, 500)}` : ''}`);
         }
@@ -338,4 +362,4 @@ function buildBookContext(bookId, opts = {}) {
   };
 }
 
-module.exports = { configure, buildBookContext, scenePath, clip };
+module.exports = { configure, buildBookContext, scenePath, clip, normKey };

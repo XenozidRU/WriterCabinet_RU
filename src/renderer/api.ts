@@ -242,6 +242,9 @@ interface WorldApi {
   createSeriesCategory: (seriesId: number, name: string) => Promise<WorldCategoryView>;
   createSeriesElement: (seriesId: number, categoryId: number | null) => Promise<WorldElementView>;
   reorderSeriesElements: (seriesId: number, orderedIds: number[]) => Promise<void>;
+  // '[v10] Копирование карточек (решение №30)': элементы мира книга↔цикл.
+  copyElementToSeries: (elementId: number) => Promise<WorldElementView>;
+  copySeriesElementToBook: (elementId: number, bookId: number) => Promise<WorldElementView>;
 }
 
 interface CharactersApi {
@@ -275,6 +278,9 @@ interface CharactersApi {
   createSeries: (seriesId: number, name?: string) => Promise<CharacterView>;
   listForBook: (bookId: number) => Promise<CharacterView[]>;
   listSeriesRelationships: (seriesId: number) => Promise<RelationshipView[]>;
+  // '[v10] Копирование карточек (решение №30)': персонажи книга↔цикл.
+  copyToSeries: (characterId: number) => Promise<CharacterView>;
+  copySeriesToBook: (characterId: number, bookId: number) => Promise<CharacterView>;
 }
 
 interface VoicesApi {
@@ -507,6 +513,9 @@ interface StructureApi {
   // '[v9] Серийная база знаний': сюжетные линии серии.
   listSeriesPlotlines: (seriesId: number) => Promise<SeriesPlotlineView[]>;
   createSeriesPlotline: (seriesId: number, name: string, description: string) => Promise<SeriesPlotlineView>;
+  // '[v10] Копирование карточек (решение №30)': события книга↔цикл.
+  copyPlotlineToSeries: (plotlineId: number) => Promise<SeriesPlotlineView>;
+  copySeriesPlotlineToBook: (plotlineId: number, bookId: number) => Promise<PlotlineLeaf>;
   createAct: (plotlineId: number, name: string) => Promise<ActLeaf>;
   updateAct: (id: number, name: string) => Promise<ActLeaf>;
   deleteAct: (id: number) => Promise<void>;
@@ -561,6 +570,15 @@ export const createSeriesPlotline = (
   name = '',
   description = ''
 ): Promise<SeriesPlotlineView> => requireStructure().createSeriesPlotline(seriesId, name, description);
+
+// '[v10] Копирование карточек (решение №30)': события книга↔цикл.
+export const copyPlotlineToSeries = (plotlineId: number): Promise<SeriesPlotlineView> =>
+  requireStructure().copyPlotlineToSeries(plotlineId);
+
+export const copySeriesPlotlineToBook = (
+  plotlineId: number,
+  bookId: number
+): Promise<PlotlineLeaf> => requireStructure().copySeriesPlotlineToBook(plotlineId, bookId);
 
 export const createAct = (plotlineId: number, name = ''): Promise<ActLeaf> =>
   requireStructure().createAct(plotlineId, name);
@@ -715,6 +733,15 @@ export const createSeriesWorldElement = (
 export const reorderSeriesWorldElements = (seriesId: number, orderedIds: number[]): Promise<void> =>
   requireWorld().reorderSeriesElements(seriesId, orderedIds);
 
+// '[v10] Копирование карточек (решение №30)': элементы мира книга↔цикл.
+export const copyWorldElementToSeries = (elementId: number): Promise<WorldElementView> =>
+  requireWorld().copyElementToSeries(elementId);
+
+export const copySeriesWorldElementToBook = (
+  elementId: number,
+  bookId: number
+): Promise<WorldElementView> => requireWorld().copySeriesElementToBook(elementId, bookId);
+
 function requireCharacters(): CharactersApi {
   if (!api) throw new Error('Персонажи недоступны: приложение запущено вне Electron');
   return api.characters;
@@ -788,6 +815,15 @@ export const listCharactersForBook = (bookId: number): Promise<CharacterView[]> 
 
 export const listSeriesRelationships = (seriesId: number): Promise<RelationshipView[]> =>
   requireCharacters().listSeriesRelationships(seriesId);
+
+// '[v10] Копирование карточек (решение №30)': персонажи книга↔цикл.
+export const copyCharacterToSeries = (characterId: number): Promise<CharacterView> =>
+  requireCharacters().copyToSeries(characterId);
+
+export const copySeriesCharacterToBook = (
+  characterId: number,
+  bookId: number
+): Promise<CharacterView> => requireCharacters().copySeriesToBook(characterId, bookId);
 
 // --- WP16 фазы 3: голоса озвучки (ТЗ 5.3) ---
 
@@ -1950,13 +1986,44 @@ export interface ImportDraft {
  * не стираются); 'replace' — перезаписать непустыми значениями черновика. */
 export type ImportDraftUpdateMode = 'fill' | 'replace';
 
-/** Выбор групп черновика для записи в книгу (чекбоксы предпросмотра). */
+/** '[v10] Решение №30': позаказный выбор позиции черновика.
+ * write — записать в книгу; toSeries — в сквозные данные цикла (копия);
+ * seriesMode — решение по совпавшей карточке цикла. */
+export interface ImportDraftItemSelection {
+  write?: boolean;
+  toSeries?: boolean;
+  seriesMode?: 'fill' | 'replace' | 'skip';
+}
+
+/** Выбор групп/позиций черновика для записи (чекбоксы предпросмотра).
+ * Без items — старый групповой выбор (всё в книгу, в цикл ничего). */
 export interface ImportDraftSelection {
   concept?: boolean;
   world?: boolean;
   characters?: boolean;
   plotlines?: boolean;
   updateMode?: ImportDraftUpdateMode;
+  items?: {
+    characters?: ImportDraftItemSelection[];
+    /** Плоский список элементов по категориям черновика (тот же порядок). */
+    elements?: ImportDraftItemSelection[];
+    plotlines?: ImportDraftItemSelection[];
+  };
+}
+
+/** '[v10]' Сопоставление позиции черновика с карточками книги и цикла. */
+export interface ImportDraftMatch {
+  name?: string;
+  title?: string;
+  inBook: boolean;
+  inSeries: boolean;
+}
+
+export interface ImportDraftMatches {
+  seriesId: number | null;
+  characters: ImportDraftMatch[];
+  elements: ImportDraftMatch[];
+  plotlines: ImportDraftMatch[];
 }
 
 export interface ImportApplyResult {
@@ -1971,6 +2038,14 @@ export interface ImportApplyResult {
     elements: number;
     characters: number;
     plotlines: number;
+  };
+  /** '[v10] Решение №30': сквозные данные цикла — создано/обновлено. */
+  series?: {
+    categories: number;
+    characters: number;
+    elements: number;
+    plotlines: number;
+    updated?: { characters: number; elements: number; plotlines: number };
   };
   skipped: string[];
 }
@@ -2106,6 +2181,8 @@ interface BookImportApi {
   analyze: (bookId: number, opts?: ImportAnalyzeOptions) => Promise<{ started: boolean; chunks: number }>;
   cancel: (bookId: number) => Promise<{ stopped: boolean }>;
   getDraft: (bookId: number) => Promise<ImportDraft | null>;
+  // '[v10] Копирование карточек (решение №30)'.
+  draftMatches: (bookId: number) => Promise<ImportDraftMatches | null>;
   applyDraft: (bookId: number, selection: ImportDraftSelection) => Promise<ImportApplyResult>;
   splitChapters: (bookId: number) => Promise<ImportChapterPreview[]>;
   applyChapters: (
@@ -2168,6 +2245,10 @@ export const cancelImportRun = (bookId: number): Promise<{ stopped: boolean }> =
 
 export const getImportDraft = (bookId: number): Promise<ImportDraft | null> =>
   requireBookImport().getDraft(bookId);
+
+/** '[v10] Решение №30': сопоставление позиций черновика с карточками книги и цикла. */
+export const getImportDraftMatches = (bookId: number): Promise<ImportDraftMatches | null> =>
+  requireBookImport().draftMatches(bookId);
 
 /** Запись черновика в книгу — только выбранные группы, после подтверждения автора. */
 export const applyImportDraft = (

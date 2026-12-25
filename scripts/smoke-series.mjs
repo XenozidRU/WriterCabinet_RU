@@ -66,12 +66,16 @@ try {
   const b1Chars = characters.listCharacters(b1.id);
   check('listCharacters книги: только книжные (1)', b1Chars.length === 1, `получено: ${b1Chars.length}`);
 
-  // --- listCharactersForBook: книга + серия, книга первыми -------------------
+  // --- listCharactersForBook: книга + серия, книга первыми; затенение (№30) ----
   const forBook = characters.listCharactersForBook(b1.id);
   check(
-    'listCharactersForBook: книжный + 2 серийных = 3',
-    forBook.length === 3,
+    'listCharactersForBook: книжный + 1 серийный (Сивцов затенён) = 2',
+    forBook.length === 2,
     `получено: ${forBook.length}`
+  );
+  check(
+    'затенение: одноимённый серийный персонаж скрыт из списка книги',
+    !forBook.some((c) => c.id === sivcov.id) && forBook.some((c) => c.id === maria.id)
   );
   check(
     'listCharactersForBook: книжный персонаж первый',

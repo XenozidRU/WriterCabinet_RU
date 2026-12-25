@@ -39,6 +39,10 @@ contextBridge.exposeInMainWorld('api', {
     // '[v9] Серийная база знаний': сюжетные линии серии.
     listSeriesPlotlines: (seriesId) => ipcRenderer.invoke('plotline:list-series', seriesId),
     createSeriesPlotline: (seriesId, name, description) => ipcRenderer.invoke('plotline:create-series', seriesId, name, description),
+    // '[v10] Копирование карточек (решение №30)': события книга↔цикл.
+    copyPlotlineToSeries: (plotlineId) => ipcRenderer.invoke('plotline:copy-to-series', plotlineId),
+    copySeriesPlotlineToBook: (plotlineId, bookId) =>
+      ipcRenderer.invoke('plotline:copy-series-to-book', plotlineId, bookId),
     createAct: (plotlineId, name) => ipcRenderer.invoke('act:create', plotlineId, name),
     updateAct: (id, name) => ipcRenderer.invoke('act:update', id, name),
     deleteAct: (id) => ipcRenderer.invoke('act:delete', id),
@@ -87,7 +91,11 @@ contextBridge.exposeInMainWorld('api', {
     getSeries: (seriesId) => ipcRenderer.invoke('world:get-series', seriesId),
     createSeriesCategory: (seriesId, name) => ipcRenderer.invoke('category:create-series', seriesId, name),
     createSeriesElement: (seriesId, categoryId) => ipcRenderer.invoke('element:create-series', seriesId, categoryId),
-    reorderSeriesElements: (seriesId, orderedIds) => ipcRenderer.invoke('element:reorder-series', seriesId, orderedIds)
+    reorderSeriesElements: (seriesId, orderedIds) => ipcRenderer.invoke('element:reorder-series', seriesId, orderedIds),
+    // '[v10] Копирование карточек (решение №30)': элементы мира книга↔цикл.
+    copyElementToSeries: (elementId) => ipcRenderer.invoke('element:copy-to-series', elementId),
+    copySeriesElementToBook: (elementId, bookId) =>
+      ipcRenderer.invoke('element:copy-series-to-book', elementId, bookId)
   },
   // WP4 (ТЗ 5.1.4): персонажи, атрибуты, связи.
   characters: {
@@ -109,7 +117,11 @@ contextBridge.exposeInMainWorld('api', {
     listSeries: (seriesId) => ipcRenderer.invoke('char:list-series', seriesId),
     createSeries: (seriesId, name) => ipcRenderer.invoke('char:create-series', seriesId, name),
     listForBook: (bookId) => ipcRenderer.invoke('char:list-for-book', bookId),
-    listSeriesRelationships: (seriesId) => ipcRenderer.invoke('rel:list-series', seriesId)
+    listSeriesRelationships: (seriesId) => ipcRenderer.invoke('rel:list-series', seriesId),
+    // '[v10] Копирование карточек (решение №30)': персонажи книга↔цикл.
+    copyToSeries: (characterId) => ipcRenderer.invoke('char:copy-to-series', characterId),
+    copySeriesToBook: (characterId, bookId) =>
+      ipcRenderer.invoke('char:copy-series-to-book', characterId, bookId)
   },
   // WP5 (ТЗ 4.3, 5.1.10): ИИ-чат + RAG. Соединения и ключи, чаты и история,
   // стриминг ответов, вставка в сцену, статус/переиндексация RAG.
@@ -281,6 +293,8 @@ contextBridge.exposeInMainWorld('api', {
     analyze: (bookId, opts) => ipcRenderer.invoke('import:analyze', bookId, opts),
     cancel: (bookId) => ipcRenderer.invoke('import:cancel', bookId),
     getDraft: (bookId) => ipcRenderer.invoke('import:get-draft', bookId),
+    // '[v10] Копирование карточек (решение №30)'.
+    draftMatches: (bookId) => ipcRenderer.invoke('import:draft-matches', bookId),
     applyDraft: (bookId, selection) => ipcRenderer.invoke('import:apply-draft', bookId, selection),
     splitChapters: (bookId) => ipcRenderer.invoke('import:split-chapters', bookId),
     applyChapters: (bookId, chapters, replace) =>

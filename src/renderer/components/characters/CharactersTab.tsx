@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  copyCharacterToSeries,
+  copySeriesCharacterToBook,
   createCharacter,
   createCharacterAttribute,
   createRelationship,
@@ -28,6 +30,7 @@ import {
   type VoiceView
 } from '../../api';
 import Dialog from '../Dialog';
+import CopyToBookDialog from '../CopyToBookDialog';
 import RowMenu from '../RowMenu';
 import { ConfirmDialog } from '../structure/StructureDialogs';
 import RelationMap, { type RelationMapMode } from './RelationMap';
@@ -72,6 +75,9 @@ export default function CharactersTab({ book }: CharactersTabProps) {
   // WP16: голоса озвучки (панель + селект в карточке персонажа).
   const [voices, setVoices] = useState<VoiceView[]>([]);
   const [voicesOpen, setVoicesOpen] = useState(false);
+  // '[v10] Копирование карточек (решение №30)': выбор книги при копировании из цикла.
+  const [copyBookOpen, setCopyBookOpen] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
 
   // Инлайн-переименование имени персонажа / заголовка атрибута.
   const [editingName, setEditingName] = useState(false);
@@ -276,6 +282,26 @@ export default function CharactersTab({ book }: CharactersTabProps) {
     });
   };
 
+  // '[v10] Копирование карточек (решение №30)': персонаж книга↔цикл.
+  const onCopyToSeries = () => {
+    if (!selected) return;
+    void run(async () => {
+      const c = await copyCharacterToSeries(selected.id);
+      setNotice(`Персонаж «${c.name}» скопирован в сквозные данные цикла.`);
+      await reloadBook();
+    });
+  };
+
+  const onCopyToBook = (targetBookId: number) => {
+    if (!selected) return;
+    void run(async () => {
+      const c = await copySeriesCharacterToBook(selected.id, targetBookId);
+      setNotice(`Персонаж «${c.name}» скопирован в книгу.`);
+      setCopyBookOpen(false);
+      await reloadBook();
+    });
+  };
+
   // --- Атрибуты --------------------------------------------------------------------
   const addAttribute = () => {
     if (!selected) return;
@@ -415,6 +441,7 @@ export default function CharactersTab({ book }: CharactersTabProps) {
       </div>
 
       {error && <p className="status-err">{error}</p>}
+      {notice && !error && <p className="status-ok">{notice}</p>}
 
       {/* Дашборд «Карта связей» */}
       {mapOpen && (
@@ -614,6 +641,32 @@ export default function CharactersTab({ book }: CharactersTabProps) {
                   </label>
 
                   <div className="row row--end">
+                    {/* '[v10] Решение №30': копирование карточки между областями. */}
+                    {scope === 'book' && seriesId != null && (
+                      <button
+                        type="button"
+                        className="btn btn--small"
+                        disabled={busy}
+                        title={`Скопировать карточку в сквозные данные цикла «${book.series_name ?? ''}»`}
+                        onClick={onCopyToSeries}
+                      >
+                        Скопировать в цикл
+                      </button>
+                    )}
+                    {scope === 'series' && seriesId != null && (
+                      <button
+                        type="button"
+                        className="btn btn--small"
+                        disabled={busy}
+                        title="Скопировать карточку в одну из книг цикла"
+                        onClick={() => {
+                          setNotice(null);
+                          setCopyBookOpen(true);
+                        }}
+                      >
+                        Скопировать в книгу…
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="btn btn--small btn--danger-ghost"
@@ -824,6 +877,19 @@ export default function CharactersTab({ book }: CharactersTabProps) {
             if (selectedId != null) await reloadCharacterData(selectedId);
             await reloadBook();
           }}
+        />
+      )}
+
+      {/* '[v10] Копирование карточек (решение №30)': выбор книги при копировании из цикла */}
+      {copyBookOpen && selected && seriesId != null && (
+        <CopyToBookDialog
+          title="Скопировать персонажа в книгу"
+          itemName={selected.name}
+          seriesId={seriesId}
+          currentBookId={bookId}
+          busy={busy}
+          onPick={(bid) => onCopyToBook(bid)}
+          onClose={() => setCopyBookOpen(false)}
         />
       )}
 
